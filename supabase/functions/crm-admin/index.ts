@@ -15,6 +15,9 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v24 (2026-11-29): config adds ers_promos (+ at) from ers_config; rules_data ers_series adds start / discount fields and
+// per-series ERS code counts (cards, cards_live = on and unused, cards_used), expire_type (0038) and card_expire. Both feed
+// the "อยู่ใน ERS ตอนนี้" lists. code_batch_file: the coupon's current series; ExpireType 0 -> codes' own expiry / use_until.
 // v23 (2026-11-26, 0037): batches carry match counts against ERS (matched / missing / wrong series / off / shown / used /
 // fraud / cancelled, cancelled-but-still-live-in-ERS) and the last ERS check time; code_batch_delete {batch_id, confirm?}
 // removes a batch outright when nothing reached ERS or LINE, else (with confirm) cancels it; code_batch_codes {batch_id}
@@ -154,8 +157,14 @@ async function rulesData() {
     where active order by coalesce(short_sort, 100 + sort)`;
   const menu = await sql`select item_id::int item_id, item_code, name, category from crm.pos_menu order by item_code nulls last, item_id`;
   // 0035 coupon codes
-  const ers_series = await sql`select series_id, name, code, active, inside, to_char(expire_date, 'YYYY-MM-DD') expire_date, branch_ids,
-      to_char(synced_at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') synced from crm.ers_coupon_series order by series_id desc`;
+  const ers_series = await sql`select s.series_id, s.name, s.code, s.active, s.inside, to_char(s.start_date, 'YYYY-MM-DD') start_date,
+      to_char(s.expire_date, 'YYYY-MM-DD') expire_date, s.expire_at, s.branch_ids, s.coupon_type, s.is_percent,
+      s.discount_percent::float discount_percent, s.discount_amount::float discount_amount, s.cash_amount::float cash_amount,
+      (select count(*)::int from crm.ers_coupon_cards e where e.series_id = s.series_id) cards,
+      (select count(*) filter (where e.active and not e.used)::int from crm.ers_coupon_cards e where e.series_id = s.series_id) cards_live,
+      (select count(*) filter (where e.used)::int from crm.ers_coupon_cards e where e.series_id = s.series_id) cards_used,
+      s.expire_type, (select to_char(max(e.expire_date), 'YYYY-MM-DD') from crm.ers_coupon_cards e where e.series_id = s.series_id) card_expire,
+      to_char(s.synced_at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') synced from crm.ers_coupon_series s order by s.series_id desc`;
   const code_counts = await sql`select template_id::int template_id, state, count(*)::int n from crm.coupon_code_state
       where template_id is not null group by 1, 2`;
   const not_ours = await sql`select t.id::int template_id, count(*) filter (where e.used)::int n, count(*)::int total
@@ -364,12 +373,17 @@ async function config() {
       to_char(valid_to, 'YYYY-MM-DD') valid_to, coalesce(branch_ids, '{}') branch_ids, sort, active, button_label, button_url from crm.promotions order by active desc, sort, valid_to desc`;
   const rewards = await sql`select r.item_code, r.ers_name, r.points, d.display_name, coalesce(d.hidden, false) hidden
       from crm.pos_rewards r left join crm.reward_display d using (item_code) order by r.points, r.item_code`;
-  const branches = await sql`select branch_id, name, active from crm.branches order by sort`;
+  const branches = await sql`select branch_id, name, active, coalesce(short, left(name, 2)) short from crm.branches order by sort`;
   const tests = await sql`select phone, points, note, to_char(expires_at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') expires
       from crm.test_points where expires_at > now() order by phone`;
   const log = await sql`select to_char(at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') at, actor, op, detail
       from crm.admin_log order by id desc limit 30`;
-  return { settings: st, form_url: form?.value ?? null, promos, rewards, branches, tests, log };
+  // v24: ERS promotions as the Mac push last saw them (crm.settings 'ers_config'.promos, every ~30 min) for the
+  // Promotions tab "อยู่ใน ERS ตอนนี้" list
+  const [ec] = await sql`select value, to_char(updated_at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') at from crm.settings where key = 'ers_config'`;
+  let ers_promos: any[] = [];
+  try { ers_promos = (ec?.value ? JSON.parse(ec.value).promos : null) || []; } catch { ers_promos = []; }
+  return { settings: st, form_url: form?.value ?? null, promos, rewards, branches, tests, log, ers_promos, ers_promos_at: ec?.at ?? null };
 }
 
 // ---------- ตั้งค่า POS checklist (v16) ----------
@@ -485,14 +499,22 @@ async function write(op: string, f: any, actor: string) {
   }
   if (op === "code_batch_file") {     // the Excel file to import into the ERS series
     const bid = Number(f.batch_id);
+    // v24: the coupon's CURRENT series (a coupon can be relinked after its batch was made), and its expiry type
     const [b] = Number.isInteger(bid) ? await sql`select b.id, b.title, b.n, s.code series_code, s.name series_name, s.coupon_type,
-        s.is_percent, s.discount_percent::float discount_percent, s.discount_amount::float discount_amount, s.cash_amount::float cash_amount, s.expire_at
-        from crm.code_batches b left join crm.ers_coupon_series s on s.series_id = b.ers_series_id where b.id = ${bid}` : [];
+        s.is_percent, s.discount_percent::float discount_percent, s.discount_amount::float discount_amount, s.cash_amount::float cash_amount, s.expire_at,
+        s.expire_type, (select to_char(max(e.expire_date), 'YYYY-MM-DD') from crm.ers_coupon_cards e where e.series_id = s.series_id) card_exp,
+        to_char(t.use_until, 'YYYY-MM-DD') use_until
+        from crm.code_batches b left join crm.coupon_templates t on t.id = b.template_id
+        left join crm.ers_coupon_series s on s.series_id = coalesce(t.ers_series_id, b.ers_series_id) where b.id = ${bid}` : [];
     if (!b) return bad("not found", 404);
     if (!b.series_name) return bad("ไม่พบชุดคูปองนี้ใน ERS (รอซิงก์รอบถัดไป)");
     const typ = ERS_COUPON_TYPE[Number(b.coupon_type)];
     if (!typ) return bad(`ยังไม่รู้ชื่อชนิดคูปอง (CouponType ${b.coupon_type}) ในไฟล์ ERS`);
-    const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(String(b.expire_at ?? ""));
+    // ERS ExpireType 0 = the series has no expiry (its ExpireDate is only the start date): use the codes' own expiry
+    // already in that series, else the coupon's use_until; never the placeholder (it would import already-expired codes)
+    const exp = b.expire_type === 0 ? (b.card_exp ? b.card_exp + " 23:59:59" : b.use_until ? b.use_until + " 23:59:59" : null) : b.expire_at;
+    if (!exp) return bad("ชุดนี้ใน ERS ไม่มีวันหมดอายุ และยังไม่มีรหัสในชุด — ใส่วัน \"ใช้ได้ถึง\" ในคูปองก่อน");
+    const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(String(exp));
     if (!m) return bad("ชุดคูปองใน ERS ไม่มีวันหมดอายุ");
     // ERS wall clock -> Excel serial (days since 1899-12-30)
     const serial = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 864e5 + 25569;
