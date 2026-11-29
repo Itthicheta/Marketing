@@ -15,6 +15,8 @@
 // crm.settings (menu_action_card, menu_action_promotions); unmapped ids are logged for re-mapping.
 // Secrets: LINE_CHANNEL_ID, LINE_CHANNEL_SECRET (stateless token minted here) or LINE_CHANNEL_ACCESS_TOKEN.
 // Deploy with verify_jwt = false (signature / one-time token / one-time key are the guards).
+// v20 (2026-11-29, 0042): the sign-up gift = the coupon template marked on_signup and switched on (signupGift); it is
+// issued with that template_id, so its use window / codes / combine settings apply like any coupon.
 // v19 (2026-11-29, 0041): no-expiry coupons (valid_to >= 2099) show "ไม่มีวันหมดอายุ"; "ใช้ร่วมกับโปรโมชั่นอื่นไม่ได้" only when
 // the coupon template is not combinable.
 // 2026-11-20 (0025): earned coupons show as one box per stack ("×N") with "ใช้ร่วมกับโปรโมชั่นอื่นไม่ได้";
@@ -150,7 +152,7 @@ const MSG = {
     `บัญชีนี้ลงทะเบียนเบอร์ ${fmtPhone(p)} ไว้แล้วค่ะ หากต้องการเปลี่ยนเบอร์ รบกวนแจ้งพนักงานที่ร้านนะคะ`,
   confirm: (p: string, reward: string | null, from: string, to: string) =>
     `สมัครสมาชิกเรียบร้อยค่ะ เบอร์สมาชิก ${fmtPhone(p)}\n` +
-    (reward ? `รับ${reward} ในการมาครั้งถัดไป ใช้ได้ ${thDate(from)} ถึง ${thDate(to)}\n` : "") +
+    (reward ? `รับ${reward} ในการมาครั้งถัดไป ใช้ได้ ${thDate(from)} ${toTh(to)}\n` : "") +
     `ครั้งหน้ากดปุ่ม "MEMBERS" ที่เมนูด้านล่าง แล้วแสดงบัตรให้แคชเชียร์ได้เลยค่ะ`,
   updated: "บันทึกข้อมูลเรียบร้อยค่ะ ขอบคุณค่ะ",
   noPromo: "ยังไม่มีโปรโมชั่นตอนนี้ค่ะ ติดตามได้เร็วๆ นี้นะคะ",
@@ -330,17 +332,27 @@ async function promotions(userId: string | null, includeInactive = false) {
   };
 }
 
+// ---------- sign-up gift (0042): the coupon template marked on_signup and switched on, else none ----------
+async function signupGift(): Promise<{ id: number; title: string; detail: string | null; from: string; to: string } | null> {
+  const [g] = await sql`select id::int id, title, detail, start_after_days sa, valid_days vd, to_char(use_until, 'YYYY-MM-DD') uu
+                        from crm.coupon_templates where on_signup and active order by id limit 1`;
+  if (!g) return null;
+  const from = bkkDate(Number(g.sa)), to = g.uu ?? bkkDate(Number(g.sa) + Number(g.vd) - 1);
+  return { id: g.id, title: g.title, detail: g.detail ?? null, from, to };
+}
+
 // ---------- sign-up button (one-time link to the form) ----------
 async function signupMessage(userId: string, s: Record<string, string>) {
   const tok = newToken();
   await sql`insert into crm.signup_tokens (token, line_user_id) values (${tok}, ${userId})`;
   const url = `${s.signup_form_url}?t=${tok}`;
+  const gift = await signupGift();
   return {
     type: "flex", altText: "สมัครสมาชิก Mama Pook",
     contents: { type: "bubble",
       body: { type: "box", layout: "vertical", spacing: "sm", contents: [
         txt("สมัครสมาชิก Mama Pook", { weight: "bold", size: "lg" }),
-        ...(s.signup_reward !== "off" ? [txt(`รับฟรี ${s.reward_text || "เก๊กฮวย 1 แก้ว"} ในการมาครั้งถัดไป`, { size: "sm" })] : []),
+        ...(gift ? [txt(`รับ ${gift.title} ในการมาครั้งถัดไป`, { size: "sm" })] : []),
         txt("สะสมแต้ม 100 บาท = 1 แต้ม เพื่อแลกของฟรี", { size: "sm", color: GREY }),
       ] },
       footer: { type: "box", layout: "vertical", contents: [{
@@ -530,9 +542,10 @@ async function signupApi(req: Request): Promise<Response> {
     const r = await tokenRow(new URL(req.url).searchParams.get("t") ?? "");
     if (!r) return json({ ok: false, error: "expired" }, 410);
     const branches = await sql`select branch_id id, name from crm.branches where active order by sort`;
+    const gift = await signupGift();
     return json({ ok: true, member: { phone: r.phone, full_name: r.full_name ?? r.display_name ?? "",
       birthday: r.birthday, branch_id: r.branch_id }, branches, privacy_version: s.privacy_version,
-      reward: s.signup_reward !== "off" ? s.reward_text : null });
+      reward: gift ? gift.title : null });
   }
   if (req.method !== "POST") return json({ ok: false, error: "method" }, 405);
   let f: any;
@@ -555,10 +568,8 @@ async function signupApi(req: Request): Promise<Response> {
   if (owner) return json({ ok: false, error: MSG.taken }, 409);
 
   const isNew = !r.phone;
-  const days = Math.max(1, parseInt(s.reward_days || "14", 10));
-  const from = bkkDate(1), to = bkkDate(days);
-  const reward = s.reward_text || "เก๊กฮวยฟรี 1 แก้ว";
-  const giveReward = s.signup_reward !== "off";   // 0015 switch (Point 2026-11-18: off for now)
+  const gift = await signupGift();   // 0042: the on_signup coupon template (replaces settings signup_reward / reward_text / reward_days)
+  const giveReward = !!gift, reward = gift?.title ?? "", from = gift?.from ?? bkkDate(1), to = gift?.to ?? bkkDate(1);
   try {
     await sql.begin(async (tx) => {
       const used = await tx`update crm.signup_tokens set used_at = now() where token = ${f.t} and used_at is null returning 1`;
@@ -568,8 +579,8 @@ async function signupApi(req: Request): Promise<Response> {
                  consent_at = now(), consent_version = ${s.privacy_version || null},
                  signup_source = coalesce(signup_source, 'form'), updated_at = now()
                where line_user_id = ${r.line_user_id}`;
-      if (isNew && giveReward) await tx`insert into crm.coupons (line_user_id, kind, title, valid_from, valid_to)
-                          values (${r.line_user_id}, 'signup', ${reward}, ${from}, ${to})
+      if (isNew && gift) await tx`insert into crm.coupons (line_user_id, kind, template_id, title, detail, valid_from, valid_to)
+                          values (${r.line_user_id}, 'signup', ${gift.id}, ${gift.title}, ${gift.detail}, ${from}, ${to})
                           on conflict (line_user_id, kind) do nothing`;
     });
   } catch (e) {

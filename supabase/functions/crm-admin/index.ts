@@ -15,6 +15,8 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v28 (2026-11-29, 0042): coupons carry on_signup (template_save, edit form; one at most); config returns signup_coupon
+// and ers_rewards (ers_config.rewards_all); pos_setup's signup_reward / reward_text come from the on_signup coupon.
 // v27 (2026-11-29, 0041): coupons carry combinable (template_save sets it from the edit form); ers_series carry allow_promo.
 // v26 (2026-11-29, 0040): coupons carry ers_snapshot (rules_data returns it); template_save with the ERS link (edit form)
 // re-copies that ERS series (row + card_expire) into it.
@@ -136,7 +138,7 @@ class Rollback extends Error {}
 
 async function rulesData() {
   const today = sql`(now() at time zone 'Asia/Bangkok')::date`;
-  const templates = await sql`select t.id::int id, t.title, t.detail, t.start_after_days, t.valid_days, t.ers_hint, t.active, t.giftable, to_char(t.issue_until, 'YYYY-MM-DD') issue_until, to_char(t.issue_from, 'YYYY-MM-DD') issue_from, to_char(t.use_until, 'YYYY-MM-DD') use_until, t.ers_series_id, t.use_codes, t.ers_snapshot, t.combinable,
+  const templates = await sql`select t.id::int id, t.title, t.detail, t.start_after_days, t.valid_days, t.ers_hint, t.active, t.giftable, to_char(t.issue_until, 'YYYY-MM-DD') issue_until, to_char(t.issue_from, 'YYYY-MM-DD') issue_from, to_char(t.use_until, 'YYYY-MM-DD') use_until, t.ers_series_id, t.use_codes, t.ers_snapshot, t.combinable, t.on_signup,
       to_char(t.use_from, 'HH24:MI') use_from, to_char(t.use_to, 'HH24:MI') use_to, coalesce(t.use_days, '{}')::int[] use_days,
       count(c.id)::int issued, count(c.redeemed_at)::int used,
       count(c.id) filter (where c.redeemed_at is null and c.valid_to < ${today})::int expired
@@ -386,9 +388,13 @@ async function config() {
   // v24: ERS promotions as the Mac push last saw them (crm.settings 'ers_config'.promos, every ~30 min) for the
   // Promotions tab "อยู่ใน ERS ตอนนี้" list
   const [ec] = await sql`select value, to_char(updated_at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') at from crm.settings where key = 'ers_config'`;
-  let ers_promos: any[] = [];
-  try { ers_promos = (ec?.value ? JSON.parse(ec.value).promos : null) || []; } catch { ers_promos = []; }
-  return { settings: st, form_url: form?.value ?? null, promos, rewards, branches, tests, log, ers_promos, ers_promos_at: ec?.at ?? null };
+  let ers_promos: any[] = [], ers_rewards: any[] = [];
+  try { const j = ec?.value ? JSON.parse(ec.value) : {}; ers_promos = j.promos || []; ers_rewards = j.rewards_all || []; } catch { ers_promos = []; }
+  // v28 (0042): the sign-up gift = the coupon marked on_signup (shown in Settings; edited in Coupon rules)
+  const [signup_coupon] = await sql`select id::int id, title, active, start_after_days, valid_days, to_char(use_until, 'YYYY-MM-DD') use_until
+      from crm.coupon_templates where on_signup order by id limit 1`;
+  return { settings: st, form_url: form?.value ?? null, promos, rewards, branches, tests, log, ers_promos, ers_promos_at: ec?.at ?? null,
+    ers_rewards, signup_coupon: signup_coupon ?? null };
 }
 
 // ---------- ตั้งค่า POS checklist (v16) ----------
@@ -408,8 +414,10 @@ async function posSetup() {
   const [ps] = await sql`select value from crm.settings where key = 'menu_action_promotions'`;
   const [tap] = await sql`select to_char(max(event_ts) at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') at from raw.line_events
       where event_type = 'postback' and payload->'postback'->>'data' like ${"%actionId=" + (ps?.value ?? "-") + "%"}`;
+  // v28 (0042): sign-up gift = the on_signup coupon (on = coupon switched on)
+  const [sg] = await sql`select title, active from crm.coupon_templates where on_signup order by id limit 1`;
   return { ers: parse(g("ers_config")?.value), ers_at: g("ers_config")?.at ?? null, manual: parse(g("pos_manual")?.value) ?? {},
-    signup_reward: g("signup_reward")?.value ?? null, reward_text: g("reward_text")?.value ?? null,
+    signup_reward: sg ? (sg.active ? "on" : "off") : "off", reward_text: sg?.title ?? null,
     expiry_note: g("points_expiry_note")?.value ?? null, templates, promos, line, promo_tap: tap?.at ?? null };
 }
 
@@ -466,6 +474,11 @@ async function write(op: string, f: any, actor: string) {
       [{ id }] = await sql`insert into crm.coupon_templates (title, detail, start_after_days, valid_days, ers_hint, active, use_from, use_to, use_days, giftable, issue_until, issue_from, use_until, ers_series_id, use_codes)
           values (${title}, ${detail}, ${sa}, ${vd}, ${hint}, ${active}, ${uf}::time, ${ut}::time, ${ud}::smallint[], ${gifts ?? true}, ${iu}::date, ${isf}::date, ${uu}::date, ${hasCodes ? ser : null}, ${hasCodes && useCodes}) returning id::int id`;
     }
+    // v28 (0042): given when a member registers — at most one coupon (edit form only)
+    if ("on_signup" in f) {
+      if (f.on_signup === true) await sql`update crm.coupon_templates set on_signup = false where on_signup and id <> ${id}`;
+      await sql`update crm.coupon_templates set on_signup = ${f.on_signup === true} where id = ${id}`;
+    }
     // v27 (0041): usable with other promotions / coupons (edit form only)
     if ("combinable" in f) await sql`update crm.coupon_templates set combinable = ${f.combinable === true} where id = ${id}`;
     // v26 (0040): the edit form sends the ERS link -> keep a copy of that ERS series as reviewed now (the switch sends none)
@@ -475,7 +488,8 @@ async function write(op: string, f: any, actor: string) {
     await log(actor, op, { id, title, detail, start_after_days: sa, valid_days: vd, ers_hint: hint, active,
       ...(win ? { use_from: uf, use_to: ut, use_days: ud } : {}), ...(gifts !== null ? { giftable: gifts } : {}), ...(hasIu ? { issue_until: iu } : {}),
       ...(hasIf ? { issue_from: isf } : {}), ...(hasUu ? { use_until: uu } : {}),
-      ...(hasCodes ? { ers_series_id: ser, use_codes: useCodes } : {}), ...("combinable" in f ? { combinable: f.combinable === true } : {}) });
+      ...(hasCodes ? { ers_series_id: ser, use_codes: useCodes } : {}), ...("combinable" in f ? { combinable: f.combinable === true } : {}),
+      ...("on_signup" in f ? { on_signup: f.on_signup === true } : {}) });
     return Response.json({ ok: true, id });
   }
   if (op === "code_batch_create") {   // 0035: n new codes for a coupon (never shown anywhere until a staff tap)
