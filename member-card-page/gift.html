@@ -69,7 +69,7 @@ function step1(errText = "") {
   main.innerHTML = `<h3>1. เลือกคูปองและจำนวน</h3>` + stacks.map(s => {
     const q = pick[s.key] || 0;
     return `<div class="cp ${q ? "on" : ""}"><b>${esc(s.title)}</b>
-      <div class="sm">${s.soon ? `เริ่มใช้ได้ ${thDate(s.vf)} ถึง ${thDate(s.vt)}` : `ใช้ได้ถึง ${thDate(s.vt)}`}</div>
+      <div class="sm">${s.vt >= '2099-01-01' ? (s.soon ? `เริ่มใช้ได้ ${thDate(s.vf)} · ไม่มีวันหมดอายุ` : 'ไม่มีวันหมดอายุ') : s.soon ? `เริ่มใช้ได้ ${thDate(s.vf)} ถึง ${thDate(s.vt)}` : `ใช้ได้ถึง ${thDate(s.vt)}`}</div>
       ${s.detail ? `<div class="sm">${esc(s.detail)}</div>` : ""}
       <div class="qty"><button data-k="${s.key}" data-d="-1" ${q ? "" : "disabled"}>−</button><span>${q}</span>
         <button data-k="${s.key}" data-d="1" ${q >= s.n ? "disabled" : ""}>+</button><span class="of">จากที่มี ${s.n} ใบ</span></div></div>`;

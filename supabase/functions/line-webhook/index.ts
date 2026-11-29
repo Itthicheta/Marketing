@@ -15,6 +15,8 @@
 // crm.settings (menu_action_card, menu_action_promotions); unmapped ids are logged for re-mapping.
 // Secrets: LINE_CHANNEL_ID, LINE_CHANNEL_SECRET (stateless token minted here) or LINE_CHANNEL_ACCESS_TOKEN.
 // Deploy with verify_jwt = false (signature / one-time token / one-time key are the guards).
+// v19 (2026-11-29, 0041): no-expiry coupons (valid_to >= 2099) show "ไม่มีวันหมดอายุ"; "ใช้ร่วมกับโปรโมชั่นอื่นไม่ได้" only when
+// the coupon template is not combinable.
 // 2026-11-20 (0025): earned coupons show as one box per stack ("×N") with "ใช้ร่วมกับโปรโมชั่นอื่นไม่ได้";
 // each staff confirm uses exactly one (onRedeemEarned). Sign-up / test coupons unchanged.
 // 2026-11-23: a confirm dies when its ยกเลิก is pressed or after 10 minutes (confirmDead).
@@ -111,6 +113,10 @@ function cleanNumber(text: string): { digitLike: boolean; phone: string | null }
 const fmtPhone = (p: string) => `${p.slice(0, 3)}-${p.slice(3, 6)}-${p.slice(6)}`;
 const bkkDate = (offsetDays = 0) => new Date(Date.now() + 7 * 3600e3 + offsetDays * 86400e3).toISOString().slice(0, 10);
 const thDate = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
+// 0041: a coupon with no expiry is stored with valid_to 2099-12-31 -> the card says "ไม่มีวันหมดอายุ" instead of a date
+const noExp = (iso: string) => !!iso && iso >= "2099-01-01";
+const untilTh = (iso: string) => noExp(iso) ? "ไม่มีวันหมดอายุ" : `ใช้ได้ถึง ${thDate(iso)}`;
+const toTh = (iso: string) => noExp(iso) ? "· ไม่มีวันหมดอายุ" : `ถึง ${thDate(iso)}`;
 // coupon use window (0030): times "HH:MM" Bangkok (use_to exclusive), days ISO 1=Mon..7=Sun; null / empty = no limit
 const TH_DAY = ["จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส.", "อา."];
 function useText(from: string | null, to: string | null, days: number[] | null): string | null {
@@ -179,9 +185,9 @@ async function memberCard(userId: string) {
            to_char(valid_from,'YYYY-MM-DD') vf, to_char(valid_to,'YYYY-MM-DD') vt,
            max(to_char(redeemed_at at time zone 'Asia/Bangkok','HH24:MI')) used_at, st, count(*)::int n,
            max(u_from) u_from, max(u_to) u_to, max(u_days) u_days,
-           bool_or(rule_id is not null and gifted_from is null and tpl_gift) giftable, max(from_name) from_name
+           bool_or(rule_id is not null and gifted_from is null and tpl_gift) giftable, max(from_name) from_name, bool_and(tpl_comb) comb
     from (select c.*, case when c.redeemed_at is not null then 'used' when ${t}::date < c.valid_from then 'soon' else 'ready' end st,
-                 to_char(tp.use_from, 'HH24:MI') u_from, to_char(tp.use_to, 'HH24:MI') u_to, array_to_string(tp.use_days, ',') u_days, coalesce(tp.giftable, false) tpl_gift,
+                 to_char(tp.use_from, 'HH24:MI') u_from, to_char(tp.use_to, 'HH24:MI') u_to, array_to_string(tp.use_days, ',') u_days, coalesce(tp.giftable, false) tpl_gift, coalesce(tp.combinable, false) tpl_comb,
                  case when c.gifted_from is not null then coalesce(gm.full_name, gm.display_name, '') end from_name
           from crm.coupons c left join crm.coupon_templates tp on tp.id = c.template_id
                left join crm.line_members gm on gm.line_user_id = c.gifted_from
@@ -238,14 +244,14 @@ async function memberCard(userId: string) {
     const contents: unknown[] = [
       txt(c.n > 1 ? `${c.title} ×${c.n}` : c.title, { weight: "bold", size: "lg", color: used ? GREY : INK, decoration: used ? "line-through" : "none" }),
       txt(used ? `ใช้สิทธิ์แล้ว ${c.used_at} น.`
-        : soon ? (c.kind === "signup" ? `ใช้ได้ในการมาครั้งถัดไป ${thDate(c.vf)} ถึง ${thDate(c.vt)}`
-                                      : `เริ่มใช้ได้ ${thDate(c.vf)} ถึง ${thDate(c.vt)}`)
-        : `ใช้ได้ถึง ${thDate(c.vt)}`, { size: "sm", color: used ? GREEN : GREY }),
+        : soon ? (c.kind === "signup" ? `ใช้ได้ในการมาครั้งถัดไป ${thDate(c.vf)} ${toTh(c.vt)}`
+                                      : `เริ่มใช้ได้ ${thDate(c.vf)} ${toTh(c.vt)}`)
+        : untilTh(c.vt), { size: "sm", color: used ? GREEN : GREY }),
     ];
     if (c.detail) contents.push(txt(c.detail, { size: "xs", color: GREY }));
     const ut = useText(c.u_from, c.u_to, c.u_days ? String(c.u_days).split(",").map(Number) : null);
     if (ut && !used) contents.push(txt(ut, { size: "xs", color: INK, weight: "bold" }));
-    if (c.earned) contents.push(txt("ใช้ร่วมกับโปรโมชั่นอื่นไม่ได้", { size: "xs", color: GREY }));
+    if (c.earned && !c.comb) contents.push(txt("ใช้ร่วมกับโปรโมชั่นอื่นไม่ได้", { size: "xs", color: GREY }));   // 0041: combinable coupons say nothing
     if (c.from_name !== null && c.from_name !== undefined) contents.push(txt(`ได้รับจาก ${maskName(c.from_name, null)}`, { size: "xs", color: GREEN }));
     const uw = useWindow(c.u_from, c.u_to, c.u_days ? String(c.u_days).split(",").map(Number) : null);
     if (c.st === "ready" && uw.ok) contents.push({
@@ -432,7 +438,7 @@ async function onRedeemEarned(userId: string, replyToken: string, id: number, ta
       throw e;
     }
     const k = String(r.code);
-    return reply(replyToken, `${tap.title}\nรหัส ${k.slice(0, 4)} ${k.slice(4)}\nใช้ได้ถึง ${thDate(r.vt)}\nกดใช้เมื่อ ${r.at} น.\n` +
+    return reply(replyToken, `${tap.title}\nรหัส ${k.slice(0, 4)} ${k.slice(4)}\n${untilTh(r.vt)}\nกดใช้เมื่อ ${r.at} น.\n` +
       `พนักงาน: ใส่รหัสนี้ใน ERS · เหลือ ${await left()} ใบ`);
   }
   if (confirmed) {
@@ -442,14 +448,14 @@ async function onRedeemEarned(userId: string, replyToken: string, id: number, ta
     if (!done.length) return reply(replyToken, `คูปองใบนี้ใช้ไปแล้วหรือหมดอายุแล้วค่ะ (เหลือ ${await left()} ใบ)`);
     return reply(replyToken, `✅ ใช้สิทธิ์ "${tap.title}" 1 ใบ เวลา ${done[0].at} น. · เหลือ ${await left()} ใบ\nพนักงาน: ใส่ส่วนลดในบิลที่ POS ค่ะ`);
   }
-  const [c] = await sql`select c.id, tp.ers_hint from crm.coupons c left join crm.coupon_templates tp on tp.id = c.template_id
+  const [c] = await sql`select c.id, tp.ers_hint, coalesce(tp.combinable, false) comb from crm.coupons c left join crm.coupon_templates tp on tp.id = c.template_id
       where c.line_user_id = ${userId} and c.template_id = ${tap.template_id} and c.title = ${tap.title}
         and c.redeemed_at is null and ${d}::date between c.valid_from and c.valid_to
       order by c.valid_to, c.id limit 1`;
   if (!c) return reply(replyToken, `วันนี้ไม่มีคูปอง "${tap.title}" ที่ใช้ได้แล้วค่ะ`);
   const text = w?.codes
     ? `สำหรับพนักงานเท่านั้น · กดยืนยันแล้วคูปองถูกใช้ทันที\nใช้ "${tap.title}" 1 ใบ? (มี ${await left()} ใบ)\nรหัสจะขึ้นหลังกดยืนยัน`
-    : `พนักงาน: ยืนยันใช้สิทธิ์ "${tap.title}" 1 ใบ? (มี ${await left()} ใบ)\nใช้ร่วมกับโปรโมชั่นอื่นไม่ได้` +
+    : `พนักงาน: ยืนยันใช้สิทธิ์ "${tap.title}" 1 ใบ? (มี ${await left()} ใบ)` + (c.comb ? "" : "\nใช้ร่วมกับโปรโมชั่นอื่นไม่ได้") +
       (c.ers_hint ? `\nใส่ ${c.ers_hint} ที่ POS` : "");
   return send(replyToken, [{
     type: "template", altText: "ยืนยันใช้สิทธิ์",

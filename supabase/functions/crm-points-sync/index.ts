@@ -17,6 +17,7 @@
 // v13 (2026-11-24): ers_config.breaks = bills that broke a launch rule (Mac push BREAKS_SQL). Here the 'c40_lines' input
 // rows (member bills with coupon-discount lines) are matched to LINE coupon taps per member per day: more coupon lines
 // than taps -> 'c40_no_tap', more taps than lines -> 'tap_no_c40'. Stored back into ers_config.breaks for Final rules.
+// v19 (2026-11-29, 0041): series carry allow_promo (ERS AllowUseWithPromotion).
 // v18 (2026-11-29, 0038): series carry expire_type (ERS ExpireType: 1 = fixed series expiry, 0 = none, the date is a placeholder).
 // v14 (2026-11-26, 0035): optional `ers_coupons` {series, cards} = ERS coupon series + every coupon code ERS holds
 // (number, active, used, used_at, branch, order / bill). Replaces crm.ers_coupon_series / crm.ers_coupon_cards, which
@@ -172,7 +173,8 @@ Deno.serve(async (req) => {
               discount_percent: Number.isFinite(Number(x.discount_percent)) && x.discount_percent !== null ? Number(x.discount_percent) : null,
               discount_amount: Number.isFinite(Number(x.discount_amount)) && x.discount_amount !== null ? Number(x.discount_amount) : null,
               cash_amount: Number.isFinite(Number(x.cash_amount)) && x.cash_amount !== null ? Number(x.cash_amount) : null,
-              expire_at: x.expire_at ? String(x.expire_at).slice(0, 19) : null, expire_type: int(x.expire_type) }));
+              expire_at: x.expire_at ? String(x.expire_at).slice(0, 19) : null, expire_type: int(x.expire_type),
+              allow_promo: x.allow_promo == null ? null : x.allow_promo === true }));
             const cards = ers_coupons.cards.filter((x: any) => int(x.card_id) !== null && x.number).map((x: any) => ({
               card_id: int(x.card_id), series_id: int(x.series_id), number: String(x.number).trim(), active: x.active === true,
               expire_date: x.expire_date ? String(x.expire_date).slice(0, 10) : null, used: x.used === true, used_at: x.used_at ?? null,
@@ -180,7 +182,7 @@ Deno.serve(async (req) => {
               inserted_at: x.inserted_at ?? null }));
             await sp`delete from crm.ers_coupon_series`;
             if (ser.length) await sp`insert into crm.ers_coupon_series ${sp(ser, "series_id", "name", "code", "active", "inside", "start_date", "expire_date", "branch_ids",
-              "coupon_type", "is_percent", "discount_percent", "discount_amount", "cash_amount", "expire_at", "expire_type")}`;
+              "coupon_type", "is_percent", "discount_percent", "discount_amount", "cash_amount", "expire_at", "expire_type", "allow_promo")}`;
             await sp`delete from crm.ers_coupon_cards`;
             for (let i = 0; i < cards.length; i += 500) {
               await sp`insert into crm.ers_coupon_cards ${sp(cards.slice(i, i + 500), "card_id", "series_id", "number", "active", "expire_date",

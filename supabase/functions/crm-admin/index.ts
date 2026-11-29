@@ -15,6 +15,7 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v27 (2026-11-29, 0041): coupons carry combinable (template_save sets it from the edit form); ers_series carry allow_promo.
 // v26 (2026-11-29, 0040): coupons carry ers_snapshot (rules_data returns it); template_save with the ERS link (edit form)
 // re-copies that ERS series (row + card_expire) into it.
 // v25 (2026-11-29, 0039): promotions carry ers_promo_id + ers_snapshot (config returns them); promo_save takes ers_promo_id
@@ -135,7 +136,7 @@ class Rollback extends Error {}
 
 async function rulesData() {
   const today = sql`(now() at time zone 'Asia/Bangkok')::date`;
-  const templates = await sql`select t.id::int id, t.title, t.detail, t.start_after_days, t.valid_days, t.ers_hint, t.active, t.giftable, to_char(t.issue_until, 'YYYY-MM-DD') issue_until, to_char(t.issue_from, 'YYYY-MM-DD') issue_from, to_char(t.use_until, 'YYYY-MM-DD') use_until, t.ers_series_id, t.use_codes, t.ers_snapshot,
+  const templates = await sql`select t.id::int id, t.title, t.detail, t.start_after_days, t.valid_days, t.ers_hint, t.active, t.giftable, to_char(t.issue_until, 'YYYY-MM-DD') issue_until, to_char(t.issue_from, 'YYYY-MM-DD') issue_from, to_char(t.use_until, 'YYYY-MM-DD') use_until, t.ers_series_id, t.use_codes, t.ers_snapshot, t.combinable,
       to_char(t.use_from, 'HH24:MI') use_from, to_char(t.use_to, 'HH24:MI') use_to, coalesce(t.use_days, '{}')::int[] use_days,
       count(c.id)::int issued, count(c.redeemed_at)::int used,
       count(c.id) filter (where c.redeemed_at is null and c.valid_to < ${today})::int expired
@@ -167,7 +168,7 @@ async function rulesData() {
       (select count(*)::int from crm.ers_coupon_cards e where e.series_id = s.series_id) cards,
       (select count(*) filter (where e.active and not e.used)::int from crm.ers_coupon_cards e where e.series_id = s.series_id) cards_live,
       (select count(*) filter (where e.used)::int from crm.ers_coupon_cards e where e.series_id = s.series_id) cards_used,
-      s.expire_type, (select to_char(max(e.expire_date), 'YYYY-MM-DD') from crm.ers_coupon_cards e where e.series_id = s.series_id) card_expire,
+      s.expire_type, (select to_char(max(e.expire_date), 'YYYY-MM-DD') from crm.ers_coupon_cards e where e.series_id = s.series_id) card_expire, s.allow_promo,
       to_char(s.synced_at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') synced from crm.ers_coupon_series s order by s.series_id desc`;
   const code_counts = await sql`select template_id::int template_id, state, count(*)::int n from crm.coupon_code_state
       where template_id is not null group by 1, 2`;
@@ -465,6 +466,8 @@ async function write(op: string, f: any, actor: string) {
       [{ id }] = await sql`insert into crm.coupon_templates (title, detail, start_after_days, valid_days, ers_hint, active, use_from, use_to, use_days, giftable, issue_until, issue_from, use_until, ers_series_id, use_codes)
           values (${title}, ${detail}, ${sa}, ${vd}, ${hint}, ${active}, ${uf}::time, ${ut}::time, ${ud}::smallint[], ${gifts ?? true}, ${iu}::date, ${isf}::date, ${uu}::date, ${hasCodes ? ser : null}, ${hasCodes && useCodes}) returning id::int id`;
     }
+    // v27 (0041): usable with other promotions / coupons (edit form only)
+    if ("combinable" in f) await sql`update crm.coupon_templates set combinable = ${f.combinable === true} where id = ${id}`;
     // v26 (0040): the edit form sends the ERS link -> keep a copy of that ERS series as reviewed now (the switch sends none)
     if (hasCodes) await sql`update crm.coupon_templates t set ers_snapshot = (select (to_jsonb(s) - 'synced_at') ||
         jsonb_build_object('card_expire', (select to_char(max(e.expire_date), 'YYYY-MM-DD') from crm.ers_coupon_cards e where e.series_id = s.series_id))
@@ -472,7 +475,7 @@ async function write(op: string, f: any, actor: string) {
     await log(actor, op, { id, title, detail, start_after_days: sa, valid_days: vd, ers_hint: hint, active,
       ...(win ? { use_from: uf, use_to: ut, use_days: ud } : {}), ...(gifts !== null ? { giftable: gifts } : {}), ...(hasIu ? { issue_until: iu } : {}),
       ...(hasIf ? { issue_from: isf } : {}), ...(hasUu ? { use_until: uu } : {}),
-      ...(hasCodes ? { ers_series_id: ser, use_codes: useCodes } : {}) });
+      ...(hasCodes ? { ers_series_id: ser, use_codes: useCodes } : {}), ...("combinable" in f ? { combinable: f.combinable === true } : {}) });
     return Response.json({ ok: true, id });
   }
   if (op === "code_batch_create") {   // 0035: n new codes for a coupon (never shown anywhere until a staff tap)
