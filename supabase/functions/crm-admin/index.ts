@@ -15,6 +15,8 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v25 (2026-11-29, 0039): promotions carry ers_promo_id + ers_snapshot (config returns them); promo_save takes ers_promo_id
+// (edit form only) and snapshots that ERS promotion from ers_config itself.
 // v24 (2026-11-29): config adds ers_promos (+ at) from ers_config; rules_data ers_series adds start / discount fields and
 // per-series ERS code counts (cards, cards_live = on and unused, cards_used), expire_type (0038) and card_expire. Both feed
 // the "อยู่ใน ERS ตอนนี้" lists. code_batch_file: the coupon's current series; ExpireType 0 -> codes' own expiry / use_until.
@@ -370,7 +372,7 @@ async function config() {
                        from crm.settings where key = any(${Object.keys(EDITABLE)}) order by key`;
   const [form] = await sql`select value from crm.settings where key = 'signup_form_url'`;
   const promos = await sql`select id, title, body, image_url, to_char(valid_from, 'YYYY-MM-DD') valid_from,
-      to_char(valid_to, 'YYYY-MM-DD') valid_to, coalesce(branch_ids, '{}') branch_ids, sort, active, button_label, button_url from crm.promotions order by active desc, sort, valid_to desc`;
+      to_char(valid_to, 'YYYY-MM-DD') valid_to, coalesce(branch_ids, '{}') branch_ids, sort, active, button_label, button_url, ers_promo_id, ers_snapshot from crm.promotions order by active desc, sort, valid_to desc`;
   const rewards = await sql`select r.item_code, r.ers_name, r.points, d.display_name, coalesce(d.hidden, false) hidden
       from crm.pos_rewards r left join crm.reward_display d using (item_code) order by r.points, r.item_code`;
   const branches = await sql`select branch_id, name, active, coalesce(short, left(name, 2)) short from crm.branches order by sort`;
@@ -760,6 +762,17 @@ async function write(op: string, f: any, actor: string) {
       const [{ n }] = await sql`select count(*)::int n from crm.branches where branch_id = any(${sql.array(ids)}::int[]) and active`;
       if (n !== ids.length) return badField("branches", "มีสาขาที่ไม่ถูกต้อง");
     }
+    // v25 (0039): link to the ERS promotion; the snapshot is taken here from ers_config (what ERS says now = what was
+    // reviewed). Sent only by the edit form, so the on/off switch keeps the link and snapshot as they are.
+    const hasLink = "ers_promo_id" in f;
+    const ersId = f.ers_promo_id == null || f.ers_promo_id === "" ? null : Number(f.ers_promo_id);
+    let snap: any = null;
+    if (hasLink && ersId !== null) {
+      if (!Number.isInteger(ersId)) return badField("ers_promo_id", "โปร ERS ไม่ถูกต้อง");
+      const [ec] = await sql`select value from crm.settings where key = 'ers_config'`;
+      try { snap = (JSON.parse(ec?.value ?? "{}").promos || []).find((x: any) => Number(x.id) === ersId) ?? null; } catch { snap = null; }
+      if (!snap) return badField("ers_promo_id", "ไม่พบโปรนี้ใน ERS");
+    }
     const bids = ids.length ? sql.array(ids) : null;
     let id = f.id ? Number(f.id) : null;
     if (id) await sql`update crm.promotions set title = ${title}, body = ${body}, image_url = ${img}, valid_from = ${vf},
@@ -767,7 +780,8 @@ async function write(op: string, f: any, actor: string) {
                         button_label = ${blabel}, button_url = ${burl} where id = ${id}`;
     else [{ id }] = await sql`insert into crm.promotions (title, body, image_url, valid_from, valid_to, branch_ids, sort, active, button_label, button_url)
                         values (${title}, ${body}, ${img}, ${vf}, ${vt}, ${bids}::int[], ${sort}, ${active}, ${blabel}, ${burl}) returning id`;
-    await log(actor, op, { id, title, valid_from: vf, valid_to: vt, branch_ids: ids.length ? ids : null, active });
+    if (hasLink) await sql`update crm.promotions set ers_promo_id = ${ersId}, ers_snapshot = ${snap ? sql.json(snap) : null} where id = ${id}`;
+    await log(actor, op, { id, title, valid_from: vf, valid_to: vt, branch_ids: ids.length ? ids : null, active, ...(hasLink ? { ers_promo_id: ersId } : {}) });
     return Response.json({ ok: true, id });
   }
   if (op === "promo_delete") {
