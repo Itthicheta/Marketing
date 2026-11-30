@@ -15,6 +15,8 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v29 (2026-11-30, 0043): promotions carry use_days (ISO 1–7, empty = every day) + use_from / use_to (HH:MM, null = all
+// day); promo_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
 // v28 (2026-11-29, 0042): coupons carry on_signup (template_save, edit form; one at most); config returns signup_coupon
 // and ers_rewards (ers_config.rewards_all); pos_setup's signup_reward / reward_text come from the on_signup coupon.
 // v27 (2026-11-29, 0041): coupons carry combinable (template_save sets it from the edit form); ers_series carry allow_promo.
@@ -377,7 +379,8 @@ async function config() {
                        from crm.settings where key = any(${Object.keys(EDITABLE)}) order by key`;
   const [form] = await sql`select value from crm.settings where key = 'signup_form_url'`;
   const promos = await sql`select id, title, body, image_url, to_char(valid_from, 'YYYY-MM-DD') valid_from,
-      to_char(valid_to, 'YYYY-MM-DD') valid_to, coalesce(branch_ids, '{}') branch_ids, sort, active, button_label, button_url, ers_promo_id, ers_snapshot from crm.promotions order by active desc, sort, valid_to desc`;
+      to_char(valid_to, 'YYYY-MM-DD') valid_to, coalesce(branch_ids, '{}') branch_ids, sort, active, button_label, button_url, ers_promo_id, ers_snapshot,
+      coalesce(use_days, '{}') use_days, to_char(use_from, 'HH24:MI') use_from, to_char(use_to, 'HH24:MI') use_to from crm.promotions order by active desc, sort, valid_to desc`;
   const rewards = await sql`select r.item_code, r.ers_name, r.points, d.display_name, coalesce(d.hidden, false) hidden
       from crm.pos_rewards r left join crm.reward_display d using (item_code) order by r.points, r.item_code`;
   const branches = await sql`select branch_id, name, active, coalesce(short, left(name, 2)) short from crm.branches order by sort`;
@@ -796,6 +799,15 @@ async function write(op: string, f: any, actor: string) {
       try { snap = (JSON.parse(ec?.value ?? "{}").promos || []).find((x: any) => Number(x.id) === ersId) ?? null; } catch { snap = null; }
       if (!snap) return badField("ers_promo_id", "ไม่พบโปรนี้ใน ERS");
     }
+    // v29 (0043): days / time, edit form only (like coupons' use window)
+    const hasUse = "use_days" in f;
+    const udays = [...new Set((Array.isArray(f.use_days) ? f.use_days : []).map(Number))].filter((d) => Number.isInteger(d) && d >= 1 && d <= 7).sort();
+    const ufrom = String(f.use_from ?? "").slice(0, 5) || null, uto = String(f.use_to ?? "").slice(0, 5) || null;
+    if (hasUse) {
+      if (ufrom && !HM.test(ufrom)) return badField("use_from", "เวลาเริ่มไม่ถูกต้อง");
+      if (uto && !HM.test(uto)) return badField("use_to", "เวลาสิ้นสุดไม่ถูกต้อง");
+      if (!!ufrom !== !!uto) return badField(ufrom ? "use_to" : "use_from", "ใส่เวลาให้ครบทั้งเริ่มและสิ้นสุด");
+    }
     const bids = ids.length ? sql.array(ids) : null;
     let id = f.id ? Number(f.id) : null;
     if (id) await sql`update crm.promotions set title = ${title}, body = ${body}, image_url = ${img}, valid_from = ${vf},
@@ -803,8 +815,9 @@ async function write(op: string, f: any, actor: string) {
                         button_label = ${blabel}, button_url = ${burl} where id = ${id}`;
     else [{ id }] = await sql`insert into crm.promotions (title, body, image_url, valid_from, valid_to, branch_ids, sort, active, button_label, button_url)
                         values (${title}, ${body}, ${img}, ${vf}, ${vt}, ${bids}::int[], ${sort}, ${active}, ${blabel}, ${burl}) returning id`;
+    if (hasUse) await sql`update crm.promotions set use_days = ${sql.array(udays)}::smallint[], use_from = ${ufrom}::time, use_to = ${uto}::time where id = ${id}`;
     if (hasLink) await sql`update crm.promotions set ers_promo_id = ${ersId}, ers_snapshot = ${snap ? sql.json(snap) : null} where id = ${id}`;
-    await log(actor, op, { id, title, valid_from: vf, valid_to: vt, branch_ids: ids.length ? ids : null, active, ...(hasLink ? { ers_promo_id: ersId } : {}) });
+    await log(actor, op, { id, title, valid_from: vf, valid_to: vt, branch_ids: ids.length ? ids : null, active, ...(hasLink ? { ers_promo_id: ersId } : {}), ...(hasUse ? { use_days: udays, use_from: ufrom, use_to: uto } : {}) });
     return Response.json({ ok: true, id });
   }
   if (op === "promo_delete") {

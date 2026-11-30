@@ -15,6 +15,7 @@
 // crm.settings (menu_action_card, menu_action_promotions); unmapped ids are logged for re-mapping.
 // Secrets: LINE_CHANNEL_ID, LINE_CHANNEL_SECRET (stateless token minted here) or LINE_CHANNEL_ACCESS_TOKEN.
 // Deploy with verify_jwt = false (signature / one-time token / one-time key are the guards).
+// v21 (2026-11-30, 0043): promotion cards show the promotion's days / time (useText, e.g. "ใช้ได้จันทร์–ศุกร์ 09:00–14:00 น.").
 // v20 (2026-11-29, 0042): the sign-up gift = the coupon template marked on_signup and switched on (signupGift); it is
 // issued with that template_id, so its use window / codes / combine settings apply like any coupon.
 // v19 (2026-11-29, 0041): no-expiry coupons (valid_to >= 2099) show "ไม่มีวันหมดอายุ"; "ใช้ร่วมกับโปรโมชั่นอื่นไม่ได้" only when
@@ -300,7 +301,8 @@ async function promotions(userId: string | null, includeInactive = false) {
                                  left join crm.branches b using (branch_id) where m.line_user_id = ${userId}` : [null];
   const rows = await sql`
     select p.title, p.body, p.image_url, to_char(p.valid_from,'YYYY-MM-DD') vf, to_char(p.valid_to,'YYYY-MM-DD') vt,
-           coalesce(cardinality(p.branch_ids), 0) > 0 only_some, p.button_label, p.button_url
+           coalesce(cardinality(p.branch_ids), 0) > 0 only_some, p.button_label, p.button_url,
+           coalesce(p.use_days, '{}') use_days, to_char(p.use_from, 'HH24:MI') use_from, to_char(p.use_to, 'HH24:MI') use_to
     from crm.promotions p
     where (p.active or ${includeInactive}) and ${t}::date between p.valid_from and p.valid_to
       and (coalesce(cardinality(p.branch_ids), 0) = 0 or ${m?.branch_id ?? -1} = any(p.branch_ids) or ${includeInactive})
@@ -323,6 +325,7 @@ async function promotions(userId: string | null, includeInactive = false) {
       body: { type: "box", layout: "vertical", spacing: "sm", contents: [
         txt(r.title, { weight: "bold", size: "md", align: "start", color: st.title_color }),
         ...(r.body ? [txt(r.body, { size: "sm", align: "start" })] : []),
+        ...(useText(r.use_from, r.use_to, r.use_days) ? [txt(useText(r.use_from, r.use_to, r.use_days)!, { size: "xs", weight: "bold", align: "start" })] : []),
         ...(meta(r) ? [txt(meta(r), { size: "xs", color: GREY, align: "start" })] : []),
       ] },
       ...(r.button_label && r.button_url ? { footer: { type: "box", layout: "vertical", contents: [{
