@@ -15,6 +15,8 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v30 (2026-11-30): members scope 'all' = every LINE friend (with or without a phone) + every ERS phone not on LINE, one row
+// each (limit 5000), plus min_reward (cheapest point reward) for the Members tab filters.
 // v29 (2026-11-30, 0043): promotions carry use_days (ISO 1–7, empty = every day) + use_from / use_to (HH:MM, null = all
 // day); promo_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
 // v28 (2026-11-29, 0042): coupons carry on_signup (template_save, edit form; one at most); config returns signup_coupon
@@ -327,8 +329,13 @@ async function overview() {
 async function members(f: any) {
   const q = String(f.q ?? "").trim();
   const like = "%" + q.replace(/[%_\\]/g, "") + "%";
-  const ers = f.scope === "ers";
-  const base = ers
+  const ers = f.scope === "ers", all = f.scope === "all";
+  const base = all
+    ? sql`select m.phone, m.line_user_id from crm.line_members m
+          union all
+          select e.phone, null from (select phone from crm.pos_points union select phone from crm.pos_member_stats) e
+          where not exists (select 1 from crm.line_members m where m.phone = e.phone)`
+    : ers
     ? sql`select e.phone, m.line_user_id from (select phone from crm.pos_points union select phone from crm.pos_member_stats) e
           left join crm.line_members m on m.phone = e.phone`
     : sql`select m.phone, m.line_user_id from crm.line_members m`;
@@ -364,14 +371,15 @@ async function members(f: any) {
     left join crm.branches lb on lb.branch_id = x.last_branch_id
     left join crm.pos_member_stats s on s.phone = bs.phone
     where ${q} = '' or bs.phone like ${like} or m.full_name ilike ${like} or m.display_name ilike ${like}
-    order by ${ers ? sql`s.visits desc nulls last, x.last_bill_at desc nulls last` : sql`m.linked_at desc nulls last, m.added_at desc`}
-    limit ${ers ? 1000 : 500}`;
+    order by ${ers || all ? sql`s.visits desc nulls last, x.last_bill_at desc nulls last, m.linked_at desc nulls last, m.added_at desc` : sql`m.linked_at desc nulls last, m.added_at desc`}
+    limit ${all ? 5000 : ers ? 1000 : 500}`;
   const [st] = await sql`select to_char(max(synced_at) at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') synced,
       to_char(min(first_visit), 'YYYY-MM-DD') since from crm.pos_member_stats`;
   // column heads for visits per branch (0021: initials G, Si, O, SS, AS, R9 in Point's order)
   const branches = await sql`select branch_id, name, coalesce(short, left(name, 2)) short from crm.branches
       where active order by coalesce(short_sort, 100 + sort)`;
-  return { rows, branches, scope: ers ? "ers" : "line", stats_synced: st?.synced ?? null, stats_since: st?.since ?? null };
+  const [mr] = await sql`select coalesce(min(points), 0)::float p from crm.pos_rewards`;
+  return { rows, branches, scope: all ? "all" : ers ? "ers" : "line", min_reward: mr?.p ?? 0, stats_synced: st?.synced ?? null, stats_since: st?.since ?? null };
 }
 
 async function config() {
