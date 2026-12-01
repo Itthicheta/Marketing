@@ -15,6 +15,8 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v32 (2026-12-01, 0045): coupon audience group:<id> (live groups re-matched, hold-out left out); coupon_preview returns overlap;
+// coupon_send records its recipients in crm.coupon_send_recipients (never in admin_log).
 // v31 (2026-12-01): pos_setup returns sends = LINE coupons sent and still usable (no audience), for the Final rules page.
 // v30 (2026-11-30): members scope 'all' = every LINE friend (with or without a phone) + every ERS phone not on LINE, one row
 // each (limit 5000), plus min_reward (cheapest point reward) for the Members tab filters.
@@ -255,6 +257,11 @@ async function audienceIds(aud: string): Promise<string[]> {
       where blocked_at is null and phone is not null and branch_id = ${Number(aud.slice(7))}`;
   else if (/^user:U[0-9a-f]{32}$/.test(aud)) rows = await sql`select line_user_id from crm.line_members
       where blocked_at is null and line_user_id = ${aud.slice(5)}`;
+  else if (/^group:\d+$/.test(aud)) {   // v32 (0045): a saved group — live ones are re-matched first; the hold-out share is left out
+    const gid = Number(aud.slice(6));
+    await sql`select crm.group_refresh(${gid})`;
+    rows = await sql`select line_user_id from crm.group_split(${gid}) where not held`;
+  }
   else throw new Error("unknown audience");
   return rows.map((r) => r.line_user_id as string);
 }
@@ -885,7 +892,10 @@ async function write(op: string, f: any, actor: string) {
     const ids = await audienceIds(aud);
     const tok = await token();
     const q = await quota(tok);
-    if (op === "coupon_preview") return Response.json({ ok: true, recipients: ids.length, quota: q });
+    if (op === "coupon_preview") {   // v32: + overlap guard (already hold an unused coupon / got a LINE coupon in 7 days / held back)
+      const [ov] = await sql`select * from crm.send_overlap(${pgArr(ids)}::text[], ${aud})`;
+      return Response.json({ ok: true, recipients: ids.length, quota: q, overlap: ov ?? null });
+    }
     const c = f.coupon ?? {};
     const title = String(c.title ?? "").trim(), desc = String(c.description ?? "").trim();
     const start = Date.parse(String(c.start ?? "")), end = Date.parse(String(c.end ?? ""));
@@ -902,6 +912,7 @@ async function write(op: string, f: any, actor: string) {
           reward, usage_condition, max_use)
         values (${actor}, ${title}, ${aud}, ${ids.length}, ${new Date(start)}, ${new Date(end)}, ${q.used},
           ${sql.json(reward)}, ${cond || null}, ${maxUse}) returning id`;
+    await sql`select crm.send_record(${sendId}, ${pgArr(ids)}::text[], ${aud})`;   // v32: who it goes to (+ held back) -> results, overlap guard
     try {
       const { couponId } = await line(tok, "/coupon", {
         title, description: desc || undefined, acquisitionCondition: { type: "normal" }, maxUseCountPerTicket: maxUse,
