@@ -15,6 +15,7 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v31 (2026-12-01): pos_setup returns sends = LINE coupons sent and still usable (no audience), for the Final rules page.
 // v30 (2026-11-30): members scope 'all' = every LINE friend (with or without a phone) + every ERS phone not on LINE, one row
 // each (limit 5000), plus min_reward (cheapest point reward) for the Members tab filters.
 // v29 (2026-11-30, 0043): promotions carry use_days (ISO 1–7, empty = every day) + use_from / use_to (HH:MM, null = all
@@ -427,9 +428,13 @@ async function posSetup() {
       where event_type = 'postback' and payload->'postback'->>'data' like ${"%actionId=" + (ps?.value ?? "-") + "%"}`;
   // v28 (0042): sign-up gift = the on_signup coupon (on = coupon switched on)
   const [sg] = await sql`select title, active from crm.coupon_templates where on_signup order by id limit 1`;
+  // v31 (Point 2026-12-01): LINE coupons sent and still usable -> the Final rules offer board (no audience: it holds LINE ids)
+  const sends = await sql`select id::int id, title, recipients, usage_condition, reward,
+      to_char(valid_from at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') valid_from, to_char(valid_to at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') valid_to
+    from crm.coupon_sends where error is null and valid_to >= now() order by id desc limit 30`;
   return { ers: parse(g("ers_config")?.value), ers_at: g("ers_config")?.at ?? null, manual: parse(g("pos_manual")?.value) ?? {},
     signup_reward: sg ? (sg.active ? "on" : "off") : "off", reward_text: sg?.title ?? null,
-    expiry_note: g("points_expiry_note")?.value ?? null, templates, promos, line, promo_tap: tap?.at ?? null };
+    expiry_note: g("points_expiry_note")?.value ?? null, templates, promos, line, promo_tap: tap?.at ?? null, sends };
 }
 
 // ---------- writes ----------
