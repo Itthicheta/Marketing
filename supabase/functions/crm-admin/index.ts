@@ -22,6 +22,8 @@
 // each (limit 5000), plus min_reward (cheapest point reward) for the Members tab filters.
 // v29 (2026-11-30, 0043): promotions carry use_days (ISO 1–7, empty = every day) + use_from / use_to (HH:MM, null = all
 // day); promo_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v33 (2026-12-03, 0046): coupons carry signup_branch_ids (template_save, edit form): the sign-up gift only for members who
+// sign up at those branches; empty = everyone.
 // v28 (2026-11-29, 0042): coupons carry on_signup (template_save, edit form; one at most); config returns signup_coupon
 // and ers_rewards (ers_config.rewards_all); pos_setup's signup_reward / reward_text come from the on_signup coupon.
 // v27 (2026-11-29, 0041): coupons carry combinable (template_save sets it from the edit form); ers_series carry allow_promo.
@@ -145,7 +147,7 @@ class Rollback extends Error {}
 
 async function rulesData() {
   const today = sql`(now() at time zone 'Asia/Bangkok')::date`;
-  const templates = await sql`select t.id::int id, t.title, t.detail, t.start_after_days, t.valid_days, t.ers_hint, t.active, t.giftable, to_char(t.issue_until, 'YYYY-MM-DD') issue_until, to_char(t.issue_from, 'YYYY-MM-DD') issue_from, to_char(t.use_until, 'YYYY-MM-DD') use_until, t.ers_series_id, t.use_codes, t.ers_snapshot, t.combinable, t.on_signup,
+  const templates = await sql`select t.id::int id, t.title, t.detail, t.start_after_days, t.valid_days, t.ers_hint, t.active, t.giftable, to_char(t.issue_until, 'YYYY-MM-DD') issue_until, to_char(t.issue_from, 'YYYY-MM-DD') issue_from, to_char(t.use_until, 'YYYY-MM-DD') use_until, t.ers_series_id, t.use_codes, t.ers_snapshot, t.combinable, t.on_signup, t.signup_branch_ids,
       to_char(t.use_from, 'HH24:MI') use_from, to_char(t.use_to, 'HH24:MI') use_to, coalesce(t.use_days, '{}')::int[] use_days,
       count(c.id)::int issued, count(c.redeemed_at)::int used,
       count(c.id) filter (where c.redeemed_at is null and c.valid_to < ${today})::int expired
@@ -502,6 +504,12 @@ async function write(op: string, f: any, actor: string) {
       if (f.on_signup === true) await sql`update crm.coupon_templates set on_signup = false where on_signup and id <> ${id}`;
       await sql`update crm.coupon_templates set on_signup = ${f.on_signup === true} where id = ${id}`;
     }
+    // v33 (0046): sign-up gift only for members who sign up at these branches (empty = everyone; edit form only)
+    if ("signup_branch_ids" in f) {
+      const sb = [...new Set<number>((Array.isArray(f.signup_branch_ids) ? f.signup_branch_ids : []).map(Number).filter((n: number) => Number.isInteger(n) && n > 0))];
+      if (sb.length) await sql`update crm.coupon_templates set signup_branch_ids = ${pgArr(sb)}::int[] where id = ${id}`;
+      else await sql`update crm.coupon_templates set signup_branch_ids = null where id = ${id}`;
+    }
     // v27 (0041): usable with other promotions / coupons (edit form only)
     if ("combinable" in f) await sql`update crm.coupon_templates set combinable = ${f.combinable === true} where id = ${id}`;
     // v26 (0040): the edit form sends the ERS link -> keep a copy of that ERS series as reviewed now (the switch sends none)
@@ -512,7 +520,8 @@ async function write(op: string, f: any, actor: string) {
       ...(win ? { use_from: uf, use_to: ut, use_days: ud } : {}), ...(gifts !== null ? { giftable: gifts } : {}), ...(hasIu ? { issue_until: iu } : {}),
       ...(hasIf ? { issue_from: isf } : {}), ...(hasUu ? { use_until: uu } : {}),
       ...(hasCodes ? { ers_series_id: ser, use_codes: useCodes } : {}), ...("combinable" in f ? { combinable: f.combinable === true } : {}),
-      ...("on_signup" in f ? { on_signup: f.on_signup === true } : {}) });
+      ...("on_signup" in f ? { on_signup: f.on_signup === true } : {}),
+      ...("signup_branch_ids" in f ? { signup_branch_ids: f.signup_branch_ids } : {}) });
     return Response.json({ ok: true, id });
   }
   if (op === "code_batch_create") {   // 0035: n new codes for a coupon (never shown anywhere until a staff tap)

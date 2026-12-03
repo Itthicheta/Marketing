@@ -16,6 +16,8 @@
 // Secrets: LINE_CHANNEL_ID, LINE_CHANNEL_SECRET (stateless token minted here) or LINE_CHANNEL_ACCESS_TOKEN.
 // Deploy with verify_jwt = false (signature / one-time token / one-time key are the guards).
 // v21 (2026-11-30, 0043): promotion cards show the promotion's days / time (useText, e.g. "ใช้ได้จันทร์–ศุกร์ 09:00–14:00 น.").
+// v22 (2026-12-03, 0046): the sign-up gift can be limited to members who pick a listed sign-up branch
+// (coupon_templates.signup_branch_ids; empty = everyone); the invite + form text then name the branches.
 // v20 (2026-11-29, 0042): the sign-up gift = the coupon template marked on_signup and switched on (signupGift); it is
 // issued with that template_id, so its use window / codes / combine settings apply like any coupon.
 // v19 (2026-11-29, 0041): no-expiry coupons (valid_to >= 2099) show "ไม่มีวันหมดอายุ"; "ใช้ร่วมกับโปรโมชั่นอื่นไม่ได้" only when
@@ -336,12 +338,16 @@ async function promotions(userId: string | null, includeInactive = false) {
 }
 
 // ---------- sign-up gift (0042): the coupon template marked on_signup and switched on, else none ----------
-async function signupGift(): Promise<{ id: number; title: string; detail: string | null; from: string; to: string } | null> {
-  const [g] = await sql`select id::int id, title, detail, start_after_days sa, valid_days vd, to_char(use_until, 'YYYY-MM-DD') uu
-                        from crm.coupon_templates where on_signup and active order by id limit 1`;
+async function signupGift(branchId?: number): Promise<{ id: number; title: string; detail: string | null; from: string; to: string; only: string | null } | null> {
+  const [g] = await sql`select id::int id, title, detail, start_after_days sa, valid_days vd, to_char(use_until, 'YYYY-MM-DD') uu, signup_branch_ids sb,
+                          (select string_agg(b.name, ', ' order by b.sort) from crm.branches b where b.branch_id = any(t.signup_branch_ids) and b.active) only_names
+                        from crm.coupon_templates t where on_signup and active order by id limit 1`;
   if (!g) return null;
+  // v22 (0046): limited by sign-up branch -> no gift for a member who picks another branch; `only` = the branch names for the invite text
+  const limited = Array.isArray(g.sb) && g.sb.length > 0;
+  if (limited && branchId !== undefined && !g.sb.map(Number).includes(branchId)) return null;
   const from = bkkDate(Number(g.sa)), to = g.uu ?? bkkDate(Number(g.sa) + Number(g.vd) - 1);
-  return { id: g.id, title: g.title, detail: g.detail ?? null, from, to };
+  return { id: g.id, title: g.title, detail: g.detail ?? null, from, to, only: limited ? (g.only_names ?? "") : null };
 }
 
 // ---------- sign-up button (one-time link to the form) ----------
@@ -355,7 +361,7 @@ async function signupMessage(userId: string, s: Record<string, string>) {
     contents: { type: "bubble",
       body: { type: "box", layout: "vertical", spacing: "sm", contents: [
         txt("สมัครสมาชิก Mama Pook", { weight: "bold", size: "lg" }),
-        ...(gift ? [txt(`รับ ${gift.title} ในการมาครั้งถัดไป`, { size: "sm" })] : []),
+        ...(gift ? [txt(`รับ ${gift.title} ในการมาครั้งถัดไป` + (gift.only ? ` (เฉพาะสมัครสาขา ${gift.only})` : ""), { size: "sm", wrap: true })] : []),
         txt("สะสมแต้ม 100 บาท = 1 แต้ม เพื่อแลกของฟรี", { size: "sm", color: GREY }),
       ] },
       footer: { type: "box", layout: "vertical", contents: [{
@@ -548,7 +554,7 @@ async function signupApi(req: Request): Promise<Response> {
     const gift = await signupGift();
     return json({ ok: true, member: { phone: r.phone, full_name: r.full_name ?? r.display_name ?? "",
       birthday: r.birthday, branch_id: r.branch_id }, branches, privacy_version: s.privacy_version,
-      reward: gift ? gift.title : null });
+      reward: gift ? gift.title + (gift.only ? ` (เฉพาะสมัครสาขา ${gift.only})` : "") : null });
   }
   if (req.method !== "POST") return json({ ok: false, error: "method" }, 405);
   let f: any;
@@ -571,7 +577,7 @@ async function signupApi(req: Request): Promise<Response> {
   if (owner) return json({ ok: false, error: MSG.taken }, 409);
 
   const isNew = !r.phone;
-  const gift = await signupGift();   // 0042: the on_signup coupon template (replaces settings signup_reward / reward_text / reward_days)
+  const gift = await signupGift(branchId);   // 0042: the on_signup coupon template (replaces settings signup_reward / reward_text / reward_days)
   const giveReward = !!gift, reward = gift?.title ?? "", from = gift?.from ?? bkkDate(1), to = gift?.to ?? bkkDate(1);
   try {
     await sql.begin(async (tx) => {
