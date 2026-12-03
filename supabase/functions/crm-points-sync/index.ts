@@ -33,8 +33,8 @@ Deno.serve(async (req) => {
   const [s] = await sql`select value from crm.settings where key = 'points_sync_key'`;
   if (!key || !s?.value || key !== s.value) return new Response("forbidden", { status: 403 });
   try {
-    const { members, rewards, branches, stats, promo_uses, visits, bills, menu, voided, ers_config, ers_coupons } = await req.json();
-    let codesSynced: number | null = null, issued: number | null = null, takenBack: number | null = null, couponError: string | null = null;
+    const { members, rewards, branches, stats, promo_uses, visits, bills, menu, voided, voided_bills, ers_config, ers_coupons } = await req.json();
+    let codesSynced: number | null = null, issued: number | null = null, takenBack: number | null = null, reopened: number | null = null, couponError: string | null = null;
     if (!Array.isArray(members) || members.length < 50) throw new Error(`members: got ${members?.length ?? 0}, refusing to replace`);
     const ok = (p: string) => /^0[689]\d{8}$/.test(p);
     const m = members.filter((r: any) => ok(String(r.phone)));
@@ -195,6 +195,17 @@ Deno.serve(async (req) => {
           console.error("ers_coupons", e);
         }
       }
+      // 0047: a pressed code coupon goes back to unused when its bill was voided (runs after the cards refresh above)
+      if (Array.isArray(voided_bills) && voided_bills.length && codesSynced !== null) {
+        try {
+          const vb = voided_bills.filter((v: any) => /^\d+-\d+$/.test(String(v?.order_id)) && /^0\d{9}$/.test(String(v?.phone)) && v.opened_at && v.voided_at)
+            .map((v: any) => ({ order_id: String(v.order_id), phone: String(v.phone), opened_at: String(v.opened_at).slice(0, 19), voided_at: String(v.voided_at).slice(0, 19) }));
+          reopened = await tx.savepoint(async (sp) => (await sp`select crm.reopen_voided_codes(${JSON.stringify(vb)}::jsonb) n`)[0].n as number);
+        } catch (e) {
+          couponError = (couponError ? couponError + " | " : "") + "reopen: " + String(e).slice(0, 200);
+          console.error("reopen_voided_codes", e);
+        }
+      } else if (Array.isArray(voided_bills)) reopened = 0;
       if (Array.isArray(rewards)) {
         await tx`delete from crm.pos_rewards`;
         const rw = rewards.map((r: any) => ({ item_code: String(r.item_code), ers_name: String(r.ers_name), points: Number(r.points) }));
@@ -211,7 +222,7 @@ Deno.serve(async (req) => {
     return Response.json({ ok: true, members: m.length, skipped: members.length - m.length, rewards: rewards?.length ?? 0, branches: branches?.length ?? 0,
       stats: stats?.length ?? 0, promo_uses: promo_uses?.length ?? 0, visits: visits?.length ?? 0,
       bills: Array.isArray(bills) ? bills.length : null, menu: Array.isArray(menu) ? menu.length : null,
-      coupons_issued: issued, coupons_taken_back: takenBack, ers_codes: codesSynced, coupon_error: couponError });
+      coupons_issued: issued, coupons_taken_back: takenBack, ers_codes: codesSynced, codes_reopened: reopened, coupon_error: couponError });
   } catch (e) {
     console.error("crm-points-sync", e);
     return Response.json({ ok: false, error: String(e) }, { status: 500 });

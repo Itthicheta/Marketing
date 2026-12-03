@@ -181,8 +181,10 @@ async function rulesData() {
       (select count(*) filter (where e.used)::int from crm.ers_coupon_cards e where e.series_id = s.series_id) cards_used,
       s.expire_type, (select to_char(max(e.expire_date), 'YYYY-MM-DD') from crm.ers_coupon_cards e where e.series_id = s.series_id) card_expire, s.allow_promo,
       to_char(s.synced_at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') synced from crm.ers_coupon_series s order by s.series_id desc`;
-  const code_counts = await sql`select template_id::int template_id, state, count(*)::int n from crm.coupon_code_state
-      where template_id is not null group by 1, 2`;
+  // 'stale' (0047) = pressed in LINE over 90 min ago and ERS still has no use for it: the two sides do not match
+  const code_counts = await sql`select template_id::int template_id,
+      case when state = 'shown' and shown_at < now() - interval '90 minutes' then 'stale' else state end state, count(*)::int n
+      from crm.coupon_code_state where template_id is not null group by 1, 2`;
   const not_ours = await sql`select t.id::int template_id, count(*) filter (where e.used)::int n, count(*)::int total
       from crm.coupon_templates t join crm.ers_coupon_cards e on e.series_id = t.ers_series_id
       where not exists (select 1 from crm.coupon_codes c where c.code = e.number) group by 1`;
@@ -193,6 +195,8 @@ async function rulesData() {
       count(*) filter (where s.state = 'pending')::int missing, count(*) filter (where s.state = 'wrong_series')::int wrong,
       count(*) filter (where s.state = 'off')::int off, count(*) filter (where s.state = 'ready')::int ready,
       count(*) filter (where s.shown_at is not null)::int shown, count(*) filter (where s.state = 'used')::int used,
+      count(*) filter (where s.matched and s.ers_used)::int ers_used,
+      count(*) filter (where s.state = 'shown' and s.shown_at < now() - interval '90 minutes')::int stale,
       count(*) filter (where s.state = 'fraud')::int fraud, count(*) filter (where s.state = 'cancelled')::int cancelled,
       count(*) filter (where s.state = 'cancelled' and s.matched and s.ers_active and not s.ers_used)::int cancelled_live
     from crm.code_batches b left join crm.coupon_code_state s on s.batch_id = b.id
@@ -650,7 +654,8 @@ async function write(op: string, f: any, actor: string) {
   }
   if (op === "codes_report") {        // codes worth a look for one coupon (newest first)
     const tid = Number(f.template_id);
-    const rows = await sql`select s.code, s.state, s.batch_id::int batch_id,
+    const rows = await sql`select s.code, case when s.state = 'shown' and s.shown_at < now() - interval '90 minutes' then 'stale' else s.state end state,
+        s.batch_id::int batch_id,
         to_char(s.shown_at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') shown_at,
         to_char(s.used_at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') used_at, b.name used_branch, s.used_bill_no,
         coalesce(m.full_name, m.display_name) member, m.phone
@@ -658,7 +663,8 @@ async function write(op: string, f: any, actor: string) {
       left join crm.line_members m on m.line_user_id = c.line_user_id
       left join crm.branches b on b.branch_id = s.used_branch_id
       where s.template_id = ${tid} and s.state not in ('ready', 'pending', 'cancelled')
-      order by coalesce(s.used_at, s.shown_at) desc nulls last limit 300`;
+      order by (s.state in ('fraud', 'wrong_series', 'off') or (s.state = 'shown' and s.shown_at < now() - interval '90 minutes')) desc,
+               coalesce(s.used_at, s.shown_at) desc nulls last limit 300`;
     const extra = await sql`select e.number code, case when e.used then 'not_ours' else 'not_ours_idle' end state,
         to_char(e.used_at at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') used_at,
         b.name used_branch, e.used_bill_no from crm.ers_coupon_cards e join crm.coupon_templates t on t.ers_series_id = e.series_id
