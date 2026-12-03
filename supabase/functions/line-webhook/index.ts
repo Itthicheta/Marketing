@@ -304,7 +304,9 @@ async function promotions(userId: string | null, includeInactive = false) {
   const rows = await sql`
     select p.title, p.body, p.image_url, to_char(p.valid_from,'YYYY-MM-DD') vf, to_char(p.valid_to,'YYYY-MM-DD') vt,
            coalesce(cardinality(p.branch_ids), 0) > 0 only_some, p.button_label, p.button_url,
-           coalesce(p.use_days, '{}') use_days, to_char(p.use_from, 'HH24:MI') use_from, to_char(p.use_to, 'HH24:MI') use_to
+           coalesce(p.use_days, '{}') use_days, to_char(p.use_from, 'HH24:MI') use_from, to_char(p.use_to, 'HH24:MI') use_to,
+           (select coalesce(json_agg(b.name order by b.sort), '[]') from crm.branches b where b.active and b.branch_id = any(p.branch_ids)) br_in,
+           (select coalesce(json_agg(b.name order by b.sort), '[]') from crm.branches b where b.active and not b.branch_id = any(p.branch_ids)) br_out
     from crm.promotions p
     where (p.active or ${includeInactive}) and ${t}::date between p.valid_from and p.valid_to
       and (coalesce(cardinality(p.branch_ids), 0) = 0 or ${m?.branch_id ?? -1} = any(p.branch_ids) or ${includeInactive})
@@ -314,7 +316,13 @@ async function promotions(userId: string | null, includeInactive = false) {
     const parts: string[] = [];
     if (st.dates === "end") parts.push(`ถึง ${thDate(r.vt)}`);
     else if (st.dates === "range") parts.push(`${r.vf.slice(8, 10)}/${r.vf.slice(5, 7)} – ${thDate(r.vt)}`);
-    if (st.branch) parts.push(r.only_some ? (m?.branch ? `สาขา ${m.branch}` : "บางสาขา") : "ทุกสาขา");
+    // name the branches the promotion runs at (not the member's own branch); short "except" form when few are left out
+    if (st.branch) {
+      const inn: string[] = r.br_in || [], out: string[] = r.br_out || [];
+      parts.push(!r.only_some || !out.length ? "ทุกสาขา"
+        : out.length <= 2 && out.length < inn.length ? `ทุกสาขา ยกเว้น ${out.join(", ")}`
+        : inn.length ? `เฉพาะสาขา ${inn.join(", ")}` : "บางสาขา");
+    }
     return parts.join(" · ");
   };
   return {
