@@ -15,6 +15,7 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v36 (2026-12-08): signup_check judges each event on its own day in six groups (see signupCheck) and takes {cum:true}.
 // v35 (2026-12-08, 0048): op signup_check {date} = per-branch sign-up check for the Overview (LINE vs ERS vs paying members).
 // v32 (2026-12-01, 0045): coupon audience group:<id> (live groups re-matched, hold-out left out); coupon_preview returns overlap;
 // coupon_send records its recipients in crm.coupon_send_recipients (never in admin_log).
@@ -274,29 +275,48 @@ async function audienceIds(aud: string): Promise<string[]> {
 }
 
 // ---------- reads ----------
-// v35 (Point 2026-12-08, 0048): Overview sign-up check — for one day, per branch: LINE sign-ups (paired with ERS or
-// LINE only), new ERS members (paired with LINE or ERS only) and member customers who paid that day but are still
-// not registered in LINE. Pairing is by phone and as of NOW. Phones leave as last 4 digits only.
+// v36 (Point 2026-12-08, 0048): Overview sign-up check. Every event is judged ON ITS OWN DAY (locked, never "as of now"):
+//   g1 LINE + ERS      LINE sign-up whose ERS record was created the same day            (correct)
+//   g2 ERS only        ERS record created with no LINE sign-up that day or before       (staff skipped LINE; `later` = signed up afterwards)
+//   g3 LINE only       LINE sign-up with no ERS record that day or before               (neutral: e.g. a friend at the table)
+//   g4 old ERS → LINE  LINE sign-up whose ERS record is older                           (old base converted)
+//   g5 old, not asked  member with an older ERS record paid that day, not on LINE by then (counts against the bill's branch)
+//   vok                same, but already on LINE by that day                            (denominator for the conversion %)
+//   g6 other branch    LINE member paid at a branch that is not the sign-up branch
+// Branch: g1/g3/g4 = LINE sign-up branch, g2 = ERS branch, g5/vok/g6 = bill branch. {date} = one day (default today);
+// {cum:true} = from the first LINE sign-up to that date, one row per person per group and branch. Phones leave as last 4 digits.
 async function signupCheck(f: any) {
-  const [t] = await sql`select to_char((now() at time zone 'Asia/Bangkok')::date, 'YYYY-MM-DD') d`;
+  const [t] = await sql`select to_char((now() at time zone 'Asia/Bangkok')::date, 'YYYY-MM-DD') d,
+      (select to_char(min(linked_at at time zone 'Asia/Bangkok')::date, 'YYYY-MM-DD') from crm.line_members where phone is not null) start`;
   const d = /^\d{4}-\d{2}-\d{2}$/.test(String(f?.date ?? "")) ? String(f.date) : t.d;
+  const cum = f?.cum === true, from = cum ? (t.start ?? d) : d;
   const branches = await sql`select branch_id, name, coalesce(short, left(name, 2)) short from crm.branches where active order by coalesce(short_sort, 100 + sort)`;
-  const [fr] = await sql`select count(*) filter (where (added_at at time zone 'Asia/Bangkok')::date = ${d}::date)::int added,
-      count(*) filter (where (added_at at time zone 'Asia/Bangkok')::date = ${d}::date and phone is null and blocked_at is null)::int added_unreg
+  const [fr] = await sql`select count(*) filter (where (added_at at time zone 'Asia/Bangkok')::date between ${from}::date and ${d}::date)::int added,
+      count(*) filter (where (added_at at time zone 'Asia/Bangkok')::date between ${from}::date and ${d}::date and phone is null and blocked_at is null)::int added_unreg
     from crm.line_members`;
-  const line = await sql`select m.branch_id, right(m.phone, 4) p4, to_char(m.linked_at at time zone 'Asia/Bangkok', 'HH24:MI') hm,
-      exists (select 1 from crm.ers_customers e where e.phone = m.phone) in_ers
-    from crm.line_members m where m.phone is not null and (m.linked_at at time zone 'Asia/Bangkok')::date = ${d}::date order by m.linked_at`;
-  const ers = await sql`select e.branch_id, right(e.phone, 4) p4, to_char(e.created_at, 'HH24:MI') hm,
-      exists (select 1 from crm.line_members m where m.phone = e.phone) in_line
-    from crm.ers_customers e where e.created_at::date = ${d}::date order by e.created_at`;
-  const visits = await sql`select b.branch_id, right(b.phone, 4) p4, to_char(min(b.opened_at) at time zone 'Asia/Bangkok', 'HH24:MI') hm, count(*)::int bills,
-      exists (select 1 from crm.line_members m where m.phone = b.phone) in_line,
-      exists (select 1 from crm.ers_customers e where e.phone = b.phone and e.created_at::date = ${d}::date) new_ers
-    from crm.pos_bills b where b.business_date = ${d}::date group by b.branch_id, b.phone order by min(b.opened_at)`;
-  const [rng] = await sql`select to_char(min(business_date), 'YYYY-MM-DD') bills_from, (select to_char(max(synced_at) at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') from crm.ers_customers) ers_at,
-      (select count(*)::int from crm.ers_customers) ers_n from crm.pos_bills`;
-  return { date: d, today: t.d, branches, friends: fr, line, ers, visits, bills_from: rng?.bills_from ?? null, ers_at: rng?.ers_at ?? null, ers_n: rng?.ers_n ?? 0 };
+  const rows = await sql`
+    with p as (select ${from}::date f, ${d}::date t),
+    lm as (select phone, branch_id, (linked_at at time zone 'Asia/Bangkok') lk from crm.line_members where phone is not null and linked_at is not null),
+    ec as (select phone, branch_id, created_at from crm.ers_customers),
+    le as (select case when e.created_at::date = l.lk::date then 'g1' when e.created_at::date < l.lk::date then 'g4' else 'g3' end g,
+             l.branch_id, l.phone, l.lk at, null::boolean later, null::int from_branch
+           from lm l left join ec e using (phone), p where l.lk::date between p.f and p.t),
+    ee as (select 'g2' g, e.branch_id, e.phone, e.created_at at, (l.lk is not null) later, null::int from_branch
+           from ec e left join lm l using (phone), p
+           where e.created_at::date between p.f and p.t and (l.lk is null or l.lk::date > e.created_at::date)),
+    vv as (select b.branch_id, b.phone, b.business_date d, min(b.opened_at at time zone 'Asia/Bangkok') at
+           from crm.pos_bills b, p where b.business_date between p.f and p.t group by 1, 2, 3),
+    ve as (select case when l.lk is null or l.lk::date > v.d then 'g5' else 'vok' end g, v.branch_id, v.phone, v.at, null::boolean later, null::int from_branch
+           from vv v join ec e using (phone) left join lm l using (phone) where e.created_at::date < v.d),
+    vx as (select 'g6' g, v.branch_id, v.phone, v.at, null::boolean later, l.branch_id from_branch
+           from vv v join lm l using (phone) where l.lk::date <= v.d and l.branch_id is not null and l.branch_id <> v.branch_id),
+    u as (select * from le union all select * from ee union all select * from ve union all select * from vx)
+    select g, branch_id, p4, to_char(at, ${cum ? "DD/MM HH24:MI" : "HH24:MI"}) at, later, from_branch from (
+      select distinct on (g, branch_id, phone) g, branch_id, right(phone, 4) p4, at, later, from_branch from u order by g, branch_id, phone, at desc) x
+    order by g, at`;
+  const [rng] = await sql`select to_char(min(business_date), 'YYYY-MM-DD') bills_from,
+      (select to_char(max(synced_at) at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') from crm.ers_customers) ers_at from crm.pos_bills`;
+  return { date: d, today: t.d, from, cum, branches, friends: fr, rows, bills_from: rng?.bills_from ?? null, ers_at: rng?.ers_at ?? null };
 }
 
 async function overview() {
