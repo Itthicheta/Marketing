@@ -15,6 +15,7 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v35 (2026-12-08, 0048): op signup_check {date} = per-branch sign-up check for the Overview (LINE vs ERS vs paying members).
 // v32 (2026-12-01, 0045): coupon audience group:<id> (live groups re-matched, hold-out left out); coupon_preview returns overlap;
 // coupon_send records its recipients in crm.coupon_send_recipients (never in admin_log).
 // v31 (2026-12-01): pos_setup returns sends = LINE coupons sent and still usable (no audience), for the Final rules page.
@@ -273,6 +274,31 @@ async function audienceIds(aud: string): Promise<string[]> {
 }
 
 // ---------- reads ----------
+// v35 (Point 2026-12-08, 0048): Overview sign-up check — for one day, per branch: LINE sign-ups (paired with ERS or
+// LINE only), new ERS members (paired with LINE or ERS only) and member customers who paid that day but are still
+// not registered in LINE. Pairing is by phone and as of NOW. Phones leave as last 4 digits only.
+async function signupCheck(f: any) {
+  const [t] = await sql`select to_char((now() at time zone 'Asia/Bangkok')::date, 'YYYY-MM-DD') d`;
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(String(f?.date ?? "")) ? String(f.date) : t.d;
+  const branches = await sql`select branch_id, name, coalesce(short, left(name, 2)) short from crm.branches where active order by coalesce(short_sort, 100 + sort)`;
+  const [fr] = await sql`select count(*) filter (where (added_at at time zone 'Asia/Bangkok')::date = ${d}::date)::int added,
+      count(*) filter (where (added_at at time zone 'Asia/Bangkok')::date = ${d}::date and phone is null and blocked_at is null)::int added_unreg
+    from crm.line_members`;
+  const line = await sql`select m.branch_id, right(m.phone, 4) p4, to_char(m.linked_at at time zone 'Asia/Bangkok', 'HH24:MI') hm,
+      exists (select 1 from crm.ers_customers e where e.phone = m.phone) in_ers
+    from crm.line_members m where m.phone is not null and (m.linked_at at time zone 'Asia/Bangkok')::date = ${d}::date order by m.linked_at`;
+  const ers = await sql`select e.branch_id, right(e.phone, 4) p4, to_char(e.created_at, 'HH24:MI') hm,
+      exists (select 1 from crm.line_members m where m.phone = e.phone) in_line
+    from crm.ers_customers e where e.created_at::date = ${d}::date order by e.created_at`;
+  const visits = await sql`select b.branch_id, right(b.phone, 4) p4, to_char(min(b.opened_at) at time zone 'Asia/Bangkok', 'HH24:MI') hm, count(*)::int bills,
+      exists (select 1 from crm.line_members m where m.phone = b.phone) in_line,
+      exists (select 1 from crm.ers_customers e where e.phone = b.phone and e.created_at::date = ${d}::date) new_ers
+    from crm.pos_bills b where b.business_date = ${d}::date group by b.branch_id, b.phone order by min(b.opened_at)`;
+  const [rng] = await sql`select to_char(min(business_date), 'YYYY-MM-DD') bills_from, (select to_char(max(synced_at) at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') from crm.ers_customers) ers_at,
+      (select count(*)::int from crm.ers_customers) ers_n from crm.pos_bills`;
+  return { date: d, today: t.d, branches, friends: fr, line, ers, visits, bills_from: rng?.bills_from ?? null, ers_at: rng?.ers_at ?? null, ers_n: rng?.ers_n ?? 0 };
+}
+
 async function overview() {
   const [s] = await sql`select value from crm.settings where key = 'menu_action_card'`;
   const [p] = await sql`select value from crm.settings where key = 'menu_action_promotions'`;
@@ -964,6 +990,7 @@ Deno.serve(async (req) => {
     const f = await req.json();
     const op = String(f.op ?? "");
     if (op === "overview") return Response.json({ ok: true, ...(await overview()) });
+    if (op === "signup_check") return Response.json({ ok: true, ...(await signupCheck(f)) });
     if (op === "members") return Response.json({ ok: true, ...(await members(f)) });
     if (op === "config") return Response.json({ ok: true, ...(await config()) });
     if (op === "rules_data") return Response.json({ ok: true, ...(await rulesData()) });
