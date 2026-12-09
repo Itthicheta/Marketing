@@ -15,6 +15,7 @@
 // crm.settings (menu_action_card, menu_action_promotions); unmapped ids are logged for re-mapping.
 // Secrets: LINE_CHANNEL_ID, LINE_CHANNEL_SECRET (stateless token minted here) or LINE_CHANNEL_ACCESS_TOKEN.
 // Deploy with verify_jwt = false (signature / one-time token / one-time key are the guards).
+// v24 (2026-12-09): promotions are shown to every member (no sign-up-branch filter); branch-limited ones always name their branches.
 // v21 (2026-11-30, 0043): promotion cards show the promotion's days / time (useText, e.g. "ใช้ได้จันทร์–ศุกร์ 09:00–14:00 น.").
 // v22 (2026-12-03, 0046): the sign-up gift can be limited to members who pick a listed sign-up branch
 // (coupon_templates.signup_branch_ids; empty = everyone); the invite + form text then name the branches.
@@ -297,10 +298,9 @@ function promoStyle(s: Record<string, string>) {
   try { return { ...PROMO_STYLE, ...JSON.parse(s.promo_style || "{}") }; } catch { return PROMO_STYLE; }
 }
 async function promotions(userId: string | null, includeInactive = false) {
-  // branch_ids (0016): null/empty = all branches; otherwise only members whose sign-up branch is listed
+  // v24 (Point 2026-12-09): every member sees every live promotion, whatever branch they signed up at; the card names
+  // the branches it runs at (always, when the promotion is limited to some branches). branch_ids null/empty = all branches.
   const t = bkkDate(), st = promoStyle(await settings());
-  const [m] = userId ? await sql`select m.branch_id, b.name branch from crm.line_members m
-                                 left join crm.branches b using (branch_id) where m.line_user_id = ${userId}` : [null];
   const rows = await sql`
     select p.title, p.body, p.image_url, to_char(p.valid_from,'YYYY-MM-DD') vf, to_char(p.valid_to,'YYYY-MM-DD') vt,
            coalesce(cardinality(p.branch_ids), 0) > 0 only_some, p.button_label, p.button_url,
@@ -309,7 +309,6 @@ async function promotions(userId: string | null, includeInactive = false) {
            (select coalesce(json_agg(b.name order by b.sort), '[]') from crm.branches b where b.active and not b.branch_id = any(p.branch_ids)) br_out
     from crm.promotions p
     where (p.active or ${includeInactive}) and ${t}::date between p.valid_from and p.valid_to
-      and (coalesce(cardinality(p.branch_ids), 0) = 0 or ${m?.branch_id ?? -1} = any(p.branch_ids) or ${includeInactive})
     order by p.sort, p.valid_to limit 12`;
   if (!rows.length) return null;
   const meta = (r: any) => {
@@ -317,7 +316,7 @@ async function promotions(userId: string | null, includeInactive = false) {
     if (st.dates === "end") parts.push(`ถึง ${thDate(r.vt)}`);
     else if (st.dates === "range") parts.push(`${r.vf.slice(8, 10)}/${r.vf.slice(5, 7)} – ${thDate(r.vt)}`);
     // name the branches the promotion runs at (not the member's own branch); short "except" form when few are left out
-    if (st.branch) {
+    if (st.branch || (r.only_some && (r.br_out || []).length)) {
       const inn: string[] = r.br_in || [], out: string[] = r.br_out || [];
       parts.push(!r.only_some || !out.length ? "ทุกสาขา"
         : out.length <= 2 && out.length < inn.length ? `ทุกสาขา ยกเว้น ${out.join(", ")}`
