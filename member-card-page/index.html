@@ -55,9 +55,9 @@ function coupon(c) {
   if (c.status === 'used') return `<div class="coupon used"><div class="t">${esc(c.title)}</div>
       <div class="ok">ใช้สิทธิ์แล้ว ${esc(c.redeemed_at.slice(11))} น.</div></div>`;
   if (c.status === 'soon') return `<div class="coupon soon"><div class="t">${esc(c.title)}</div>
-      <div class="d">ใช้ได้ในการมาครั้งถัดไป ตั้งแต่ ${th(c.valid_from)} ถึง ${th(c.valid_to)}</div></div>`;
+      <div class="d">เริ่มใช้ได้ ${th(c.valid_from)}</div><div class="d">ใช้ก่อนวันที่ ${th(c.valid_to)}</div></div>`;
   return `<div class="coupon"><div class="t">${esc(c.title)}</div>
-      <div class="d">ใช้ได้ถึง ${th(c.valid_to)}</div>
+      <div class="d">ใช้ก่อนวันที่ ${th(c.valid_to)}</div>
       <button class="use" onclick="redeem(${Number(c.id)}, '${esc(c.title)}')">ใช้สิทธิ์ (สำหรับพนักงาน)</button></div>`;
 }
 

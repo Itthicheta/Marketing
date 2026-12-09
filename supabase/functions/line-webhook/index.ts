@@ -15,6 +15,7 @@
 // crm.settings (menu_action_card, menu_action_promotions); unmapped ids are logged for re-mapping.
 // Secrets: LINE_CHANNEL_ID, LINE_CHANNEL_SECRET (stateless token minted here) or LINE_CHANNEL_ACCESS_TOKEN.
 // Deploy with verify_jwt = false (signature / one-time token / one-time key are the guards).
+// v25 (2026-12-09): coupon dates in two short lines (Point): start line from the coupon's own start date (startTh), then "ใช้ก่อนวันที่ …".
 // v24 (2026-12-09): promotions are shown to every member (no sign-up-branch filter); branch-limited ones always name their branches.
 // v21 (2026-11-30, 0043): promotion cards show the promotion's days / time (useText, e.g. "ใช้ได้จันทร์–ศุกร์ 09:00–14:00 น.").
 // v22 (2026-12-03, 0046): the sign-up gift can be limited to members who pick a listed sign-up branch
@@ -121,8 +122,9 @@ const bkkDate = (offsetDays = 0) => new Date(Date.now() + 7 * 3600e3 + offsetDay
 const thDate = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
 // 0041: a coupon with no expiry is stored with valid_to 2099-12-31 -> the card says "ไม่มีวันหมดอายุ" instead of a date
 const noExp = (iso: string) => !!iso && iso >= "2099-01-01";
-const untilTh = (iso: string) => noExp(iso) ? "ไม่มีวันหมดอายุ" : `ใช้ได้ถึง ${thDate(iso)}`;
-const toTh = (iso: string) => noExp(iso) ? "· ไม่มีวันหมดอายุ" : `ถึง ${thDate(iso)}`;
+const untilTh = (iso: string) => noExp(iso) ? "ไม่มีวันหมดอายุ" : `ใช้ก่อนวันที่ ${thDate(iso)}`;
+// v25: when a sign-up gift starts, said from its own start date (never typed by hand): today / tomorrow / a date
+const startTh = (vf: string) => vf <= bkkDate() ? "ใช้ได้ทันที" : vf === bkkDate(1) ? "ใช้ได้ในวันถัดไปหลังสมัคร" : `เริ่มใช้ได้ ${thDate(vf)}`;
 // coupon use window (0030): times "HH:MM" Bangkok (use_to exclusive), days ISO 1=Mon..7=Sun; null / empty = no limit
 const TH_DAY = ["จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส.", "อา."];
 function useText(from: string | null, to: string | null, days: number[] | null): string | null {
@@ -156,7 +158,7 @@ const MSG = {
     `บัญชีนี้ลงทะเบียนเบอร์ ${fmtPhone(p)} ไว้แล้วค่ะ หากต้องการเปลี่ยนเบอร์ รบกวนแจ้งพนักงานที่ร้านนะคะ`,
   confirm: (p: string, reward: string | null, from: string, to: string) =>
     `สมัครสมาชิกเรียบร้อยค่ะ เบอร์สมาชิก ${fmtPhone(p)}\n` +
-    (reward ? `รับ${reward} ในการมาครั้งถัดไป ใช้ได้ ${thDate(from)} ${toTh(to)}\n` : "") +
+    (reward ? `รับ${reward}\n${startTh(from)}\n${untilTh(to)}\n` : "") +
     `ครั้งหน้ากดปุ่ม "MEMBERS" ที่เมนูด้านล่าง แล้วแสดงบัตรให้แคชเชียร์ได้เลยค่ะ`,
   updated: "บันทึกข้อมูลเรียบร้อยค่ะ ขอบคุณค่ะ",
   noPromo: "ยังไม่มีโปรโมชั่นตอนนี้ค่ะ ติดตามได้เร็วๆ นี้นะคะ",
@@ -250,10 +252,10 @@ async function memberCard(userId: string) {
     const contents: unknown[] = [
       txt(c.n > 1 ? `${c.title} ×${c.n}` : c.title, { weight: "bold", size: "lg", color: used ? GREY : INK, decoration: used ? "line-through" : "none" }),
       txt(used ? `ใช้สิทธิ์แล้ว ${c.used_at} น.`
-        : soon ? (c.kind === "signup" ? `ใช้ได้ในการมาครั้งถัดไป ${thDate(c.vf)} ${toTh(c.vt)}`
-                                      : `เริ่มใช้ได้ ${thDate(c.vf)} ${toTh(c.vt)}`)
+        : soon ? (c.kind === "signup" ? startTh(c.vf) : `เริ่มใช้ได้ ${thDate(c.vf)}`)
         : untilTh(c.vt), { size: "sm", color: used ? GREEN : GREY }),
     ];
+    if (soon) contents.push(txt(untilTh(c.vt), { size: "sm", color: GREY }));   // v25: line 2 = the last day
     if (c.detail) contents.push(txt(c.detail, { size: "xs", color: GREY }));
     const ut = useText(c.u_from, c.u_to, c.u_days ? String(c.u_days).split(",").map(Number) : null);
     if (ut && !used) contents.push(txt(ut, { size: "xs", color: INK, weight: "bold" }));
@@ -368,7 +370,7 @@ async function signupMessage(userId: string, s: Record<string, string>) {
     contents: { type: "bubble",
       body: { type: "box", layout: "vertical", spacing: "sm", contents: [
         txt("สมัครสมาชิก Mama Pook", { weight: "bold", size: "lg" }),
-        ...(gift ? [txt(`รับ ${gift.title} ในการมาครั้งถัดไป` + (gift.only ? ` (เฉพาะสมัครสาขา ${gift.only})` : ""), { size: "sm", wrap: true })] : []),
+        ...(gift ? [txt(`รับ ${gift.title} · ${startTh(gift.from)}` + (gift.only ? ` (เฉพาะสมัครสาขา ${gift.only})` : ""), { size: "sm", wrap: true })] : []),
         txt("สะสมแต้ม 100 บาท = 1 แต้ม เพื่อแลกของฟรี", { size: "sm", color: GREY }),
       ] },
       footer: { type: "box", layout: "vertical", contents: [{
@@ -561,7 +563,7 @@ async function signupApi(req: Request): Promise<Response> {
     const gift = await signupGift();
     return json({ ok: true, member: { phone: r.phone, full_name: r.full_name ?? r.display_name ?? "",
       birthday: r.birthday, branch_id: r.branch_id }, branches, privacy_version: s.privacy_version,
-      reward: gift ? gift.title + (gift.only ? ` (เฉพาะสมัครสาขา ${gift.only})` : "") : null });
+      reward: gift ? gift.title + (gift.only ? ` (เฉพาะสมัครสาขา ${gift.only})` : "") : null, reward_start: gift ? startTh(gift.from) : null });
   }
   if (req.method !== "POST") return json({ ok: false, error: "method" }, 405);
   let f: any;

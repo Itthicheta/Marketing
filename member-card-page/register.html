@@ -43,7 +43,7 @@ async function start() {
   let d;
   try { d = await (await fetch(`${API}?t=${encodeURIComponent(t)}`)).json(); } catch { d = null; }
   if (!d || !d.ok) return doneMsg("ลิงก์นี้ใช้แล้วหรือหมดอายุ", "กลับไปที่แชต LINE แล้วกดปุ่ม MEMBERS เพื่อรับลิงก์ใหม่ค่ะ");
-  if (d.reward) document.getElementById("sub").textContent = `รับฟรี ${d.reward} ในการมาครั้งถัดไป`;
+  if (d.reward) document.getElementById("sub").textContent = `รับฟรี ${d.reward} · ${d.reward_start || "ใช้ได้ในวันถัดไปหลังสมัคร"}`;
   const m = d.member, today = new Date().toISOString().slice(0, 10);
   main.innerHTML = `
     <label for="name">ชื่อ-นามสกุล <span class="req">*</span></label>
