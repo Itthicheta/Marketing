@@ -15,6 +15,8 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v37 (2026-12-09): rules_data templates carry `held` = coupons given out, still usable, with no code taken yet (codes are
+// taken when the member presses use), so the page can show ready codes minus coupons already promised.
 // v36 (2026-12-08): signup_check judges each event on its own day in six groups (see signupCheck) and takes {cum:true}.
 // v35 (2026-12-08, 0048): op signup_check {date} = per-branch sign-up check for the Overview (LINE vs ERS vs paying members).
 // v32 (2026-12-01, 0045): coupon audience group:<id> (live groups re-matched, hold-out left out); coupon_preview returns overlap;
@@ -152,8 +154,10 @@ async function rulesData() {
   const templates = await sql`select t.id::int id, t.title, t.detail, t.start_after_days, t.valid_days, t.ers_hint, t.active, t.giftable, to_char(t.issue_until, 'YYYY-MM-DD') issue_until, to_char(t.issue_from, 'YYYY-MM-DD') issue_from, to_char(t.use_until, 'YYYY-MM-DD') use_until, t.ers_series_id, t.use_codes, t.ers_snapshot, t.combinable, t.on_signup, t.signup_branch_ids,
       to_char(t.use_from, 'HH24:MI') use_from, to_char(t.use_to, 'HH24:MI') use_to, coalesce(t.use_days, '{}')::int[] use_days,
       count(c.id)::int issued, count(c.redeemed_at)::int used,
-      count(c.id) filter (where c.redeemed_at is null and c.valid_to < ${today})::int expired
+      count(c.id) filter (where c.redeemed_at is null and c.valid_to < ${today})::int expired,
+      count(c.id) filter (where c.redeemed_at is null and c.valid_to >= ${today} and cc.code is null)::int held
     from crm.coupon_templates t left join crm.coupons c on c.template_id = t.id
+    left join crm.coupon_codes cc on cc.coupon_id = c.id
     group by t.id order by t.active desc, t.id desc`;
   const rules = await sql`select r.id::int id, r.name, r.template_id::int template_id, r.group_id::int group_id,
       coalesce(r.branch_ids, '{}') branch_ids, coalesce(r.days, '{}') days,
