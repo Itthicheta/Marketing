@@ -15,6 +15,8 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v39 (2026-12-10, 0049): signup_check block B = every member visit from crm.member_days (kept for good) as on / reg / no
+// (LINE before that day / joined that day / not on LINE), `later` on those rows = new ERS member that day; g5 and vok are gone.
 // v38 (2026-12-10): signup_check takes {from} for a date range and returns pid (person number within the answer).
 // v37 (2026-12-09): rules_data templates carry `held` = coupons given out, still usable, with no code taken yet (codes are
 // taken when the member presses use), so the page can show ready codes minus coupons already promised.
@@ -311,18 +313,19 @@ async function signupCheck(f: any) {
     ee as (select 'g2' g, e.branch_id, e.phone, e.created_at at, (l.lk is not null) later, null::int from_branch
            from ec e left join lm l using (phone), p
            where e.created_at::date between p.f and p.t and (l.lk is null or l.lk::date > e.created_at::date)),
-    vv as (select b.branch_id, b.phone, b.business_date d, min(b.opened_at at time zone 'Asia/Bangkok') at
-           from crm.pos_bills b, p where b.business_date between p.f and p.t group by 1, 2, 3),
-    ve as (select case when l.lk is null or l.lk::date > v.d then 'g5' else 'vok' end g, v.branch_id, v.phone, v.at, null::boolean later, null::int from_branch
-           from vv v join ec e using (phone) left join lm l using (phone) where e.created_at::date < v.d),
-    vx as (select 'g6' g, v.branch_id, v.phone, v.at, null::boolean later, l.branch_id from_branch
+    vv as (select m.branch_id, m.phone, m.d, m.at from crm.member_days m, p where m.d between p.f and p.t),
+    -- v39 block B "using": every member visit (phone x branch x day) by LINE status on that day; isnew = ERS record made that day
+    ve as (select case when l.lk::date < v.d then 'on' when l.lk::date = v.d then 'reg' else 'no' end g, v.branch_id, v.phone, v.at,
+             (e.created_at::date = v.d) later, null::int from_branch, v.d
+           from vv v left join ec e using (phone) left join lm l using (phone)),
+    vx as (select 'g6' g, v.branch_id, v.phone, v.at, null::boolean later, l.branch_id from_branch, v.d
            from vv v join lm l using (phone) where l.lk::date <= v.d and l.branch_id is not null and l.branch_id <> v.branch_id),
-    u as (select * from le union all select * from ee union all select * from ve union all select * from vx)
+    u as (select *, null::date d from le union all select *, null::date d from ee union all select * from ve union all select * from vx)
     select g, branch_id, right(phone, 4) p4, dense_rank() over (order by phone)::int pid, to_char(at, ${many ? "DD/MM HH24:MI" : "HH24:MI"}) at, later, from_branch from (
-      select distinct on (g, branch_id, phone) g, branch_id, phone, at, later, from_branch from u order by g, branch_id, phone, at desc) x
+      select distinct on (g, branch_id, phone, d) g, branch_id, phone, at, later, from_branch from u order by g, branch_id, phone, d, at desc) x
     order by g, at`;
-  const [rng] = await sql`select to_char(min(business_date), 'YYYY-MM-DD') bills_from,
-      (select to_char(max(synced_at) at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') from crm.ers_customers) ers_at from crm.pos_bills`;
+  const [rng] = await sql`select (select to_char(min(d), 'YYYY-MM-DD') from crm.member_days) bills_from,
+      (select to_char(max(synced_at) at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') from crm.ers_customers) ers_at`;
   return { date: d, today: t.d, from, cum, branches, friends: fr, rows, bills_from: rng?.bills_from ?? null, ers_at: rng?.ers_at ?? null };
 }
 

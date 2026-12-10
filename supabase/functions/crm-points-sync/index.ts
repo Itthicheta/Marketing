@@ -9,6 +9,7 @@
 // v9 (2026-11-20, 0025): optional `bills` (14 days of in-store bills with lines + voids_earning) replaces crm.pos_bills /
 // crm.pos_bill_lines, optional `menu` replaces crm.pos_menu; then crm.apply_coupon_rules() issues earned member-card
 // coupons inside a savepoint (a rule error is reported as coupon_error and never blocks the points sync).
+// v22 (2026-12-10, 0049): optional `member_days` [{phone, branch_id, d, at}] upserted into crm.member_days (kept for good).
 // v21 (2026-12-08, 0048): optional `ers_customers` [{phone, created_at, branch_id}] replaces crm.ers_customers (Overview sign-up check).
 // v10 (0026): bills carry `total` (bill amount incl. VAT) for amount rules.
 // v11 (0029, 2026-11-24): optional `voided` {orders, lines} = member bills voided in the last 21 days; before issuing,
@@ -34,8 +35,9 @@ Deno.serve(async (req) => {
   const [s] = await sql`select value from crm.settings where key = 'points_sync_key'`;
   if (!key || !s?.value || key !== s.value) return new Response("forbidden", { status: 403 });
   try {
-    const { members, rewards, branches, stats, promo_uses, visits, bills, menu, voided, voided_bills, ers_config, ers_coupons, ers_customers } = await req.json();
+    const { members, rewards, branches, stats, promo_uses, visits, bills, menu, voided, voided_bills, ers_config, ers_coupons, ers_customers, member_days } = await req.json();
     let ersCust: number | null = null;
+    let memberDays: number | null = null;
     let codesSynced: number | null = null, issued: number | null = null, takenBack: number | null = null, reopened: number | null = null, couponError: string | null = null;
     if (!Array.isArray(members) || members.length < 50) throw new Error(`members: got ${members?.length ?? 0}, refusing to replace`);
     const ok = (p: string) => /^0[689]\d{8}$/.test(p);
@@ -217,6 +219,16 @@ Deno.serve(async (req) => {
         for (let i = 0; i < ec.length; i += 500) await tx`insert into crm.ers_customers ${tx(ec.slice(i, i + 500), "phone", "created_at", "branch_id")}`;
         ersCust = ec.length;
       }
+      // v22 (0049): member visits (phone x branch x day), upserted and never deleted
+      if (Array.isArray(member_days) && member_days.length) {
+        const seen = new Set<string>();
+        const md = member_days.filter((r: any) => ok(String(r?.phone)) && Number.isInteger(r.branch_id) && /^\d{4}-\d{2}-\d{2}$/.test(String(r.d))
+            && !seen.has(`${r.phone}|${r.branch_id}|${r.d}`) && seen.add(`${r.phone}|${r.branch_id}|${r.d}`))
+          .map((r: any) => ({ phone: String(r.phone), branch_id: r.branch_id, d: String(r.d), at: r.at ? String(r.at).slice(0, 19) : null }));
+        for (let i = 0; i < md.length; i += 500) await tx`insert into crm.member_days ${tx(md.slice(i, i + 500), "phone", "branch_id", "d", "at")}
+          on conflict (phone, branch_id, d) do update set at = least(crm.member_days.at, excluded.at), synced_at = now()`;
+        memberDays = md.length;
+      }
       if (Array.isArray(rewards)) {
         await tx`delete from crm.pos_rewards`;
         const rw = rewards.map((r: any) => ({ item_code: String(r.item_code), ers_name: String(r.ers_name), points: Number(r.points) }));
@@ -233,7 +245,7 @@ Deno.serve(async (req) => {
     return Response.json({ ok: true, members: m.length, skipped: members.length - m.length, rewards: rewards?.length ?? 0, branches: branches?.length ?? 0,
       stats: stats?.length ?? 0, promo_uses: promo_uses?.length ?? 0, visits: visits?.length ?? 0,
       bills: Array.isArray(bills) ? bills.length : null, menu: Array.isArray(menu) ? menu.length : null,
-      coupons_issued: issued, coupons_taken_back: takenBack, ers_codes: codesSynced, codes_reopened: reopened, ers_customers: ersCust, coupon_error: couponError });
+      coupons_issued: issued, coupons_taken_back: takenBack, ers_codes: codesSynced, codes_reopened: reopened, ers_customers: ersCust, member_days: memberDays, coupon_error: couponError });
   } catch (e) {
     console.error("crm-points-sync", e);
     return Response.json({ ok: false, error: String(e) }, { status: 500 });
