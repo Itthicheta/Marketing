@@ -15,6 +15,7 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v41 (2026-12-10): signup_check {cum} starts at the first ERS member (was the first LINE sign-up).
 // v40 (2026-12-10, 0050): overview returns the funnel f_added / f_signed / f_ers / f_paid / f_back / f_redeem.
 // v39 (2026-12-10, 0049): signup_check block B = every member visit from crm.member_days (kept for good) as on / reg / no
 // (LINE before that day / joined that day / not on LINE), `later` on those rows = new ERS member that day; g5 and vok are gone.
@@ -295,7 +296,8 @@ async function audienceIds(aud: string): Promise<string[]> {
 // {cum:true} = from the first LINE sign-up to that date, one row per person per group and branch. Phones leave as last 4 digits.
 async function signupCheck(f: any) {
   const [t] = await sql`select to_char((now() at time zone 'Asia/Bangkok')::date, 'YYYY-MM-DD') d,
-      (select to_char(min(linked_at at time zone 'Asia/Bangkok')::date, 'YYYY-MM-DD') from crm.line_members where phone is not null) start`;
+      (select to_char(least((select min(created_at)::date from crm.ers_customers),
+        (select min(linked_at at time zone 'Asia/Bangkok')::date from crm.line_members where phone is not null)), 'YYYY-MM-DD')) start`;   // v41: all time = since the first ERS member
   const d = /^\d{4}-\d{2}-\d{2}$/.test(String(f?.date ?? "")) ? String(f.date) : t.d;
   // v38: {from} = first day of a chosen range (ignored with cum); pid = one number per person inside this answer (for totals)
   const fromIn = /^\d{4}-\d{2}-\d{2}$/.test(String(f?.from ?? "")) && String(f.from) <= d ? String(f.from) : d;
