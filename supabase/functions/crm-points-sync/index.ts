@@ -9,6 +9,7 @@
 // v9 (2026-11-20, 0025): optional `bills` (14 days of in-store bills with lines + voids_earning) replaces crm.pos_bills /
 // crm.pos_bill_lines, optional `menu` replaces crm.pos_menu; then crm.apply_coupon_rules() issues earned member-card
 // coupons inside a savepoint (a rule error is reported as coupon_error and never blocks the points sync).
+// v23 (2026-12-10, 0050): members carry last_redeem_at (last bill paid with points) -> crm.pos_points.last_redeem_at.
 // v22 (2026-12-10, 0049): optional `member_days` [{phone, branch_id, d, at}] upserted into crm.member_days (kept for good).
 // v21 (2026-12-08, 0048): optional `ers_customers` [{phone, created_at, branch_id}] replaces crm.ers_customers (Overview sign-up check).
 // v10 (0026): bills carry `total` (bill amount incl. VAT) for amount rules.
@@ -47,9 +48,9 @@ Deno.serve(async (req) => {
       for (let i = 0; i < m.length; i += 500) {
         const chunk = m.slice(i, i + 500).map((r: any) => ({
           phone: String(r.phone), points: Number(r.points) || 0, as_of: r.as_of,
-          last_bill_at: r.last_bill_at ?? null, last_branch_id: r.last_branch_id ?? null,
+          last_bill_at: r.last_bill_at ?? null, last_branch_id: r.last_branch_id ?? null, last_redeem_at: r.last_redeem_at ?? null,
         }));
-        await tx`insert into crm.pos_points ${tx(chunk, "phone", "points", "as_of", "last_bill_at", "last_branch_id")}`;
+        await tx`insert into crm.pos_points ${tx(chunk, "phone", "points", "as_of", "last_bill_at", "last_branch_id", "last_redeem_at")}`;
       }
       // demo balances (crm.test_points, 0013) survive the replace until they expire
       await tx`insert into crm.pos_points (phone, points, as_of)

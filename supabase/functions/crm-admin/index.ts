@@ -15,6 +15,7 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v40 (2026-12-10, 0050): overview returns the funnel f_added / f_signed / f_ers / f_paid / f_back / f_redeem.
 // v39 (2026-12-10, 0049): signup_check block B = every member visit from crm.member_days (kept for good) as on / reg / no
 // (LINE before that day / joined that day / not on LINE), `later` on those rows = new ERS member that day; g5 and vok are gone.
 // v38 (2026-12-10): signup_check takes {from} for a date range and returns pid (person number within the answer).
@@ -346,6 +347,16 @@ async function overview() {
       count(*) filter (where phone is not null and exists (select 1 from crm.pos_points x, minr where x.phone = m.phone and minr.mp > 0 and x.points >= minr.mp)) reward_ready,
       count(*) filter (where phone is not null and exists (select 1 from crm.pos_points x where x.phone = m.phone and x.last_bill_at >= now() - interval '30 days')) active30,
       count(*) filter (where linked_at >= now() - interval '7 days')               new7,
+      -- v40 funnel "friend to regular": everyone who ever added the account, then what happened SINCE they joined
+      count(*)                                                                      f_added,
+      count(*) filter (where phone is not null)                                    f_signed,
+      count(*) filter (where phone is not null and exists (select 1 from crm.ers_customers e where e.phone = m.phone)) f_ers,
+      count(*) filter (where phone is not null and (select count(*) from crm.member_days v where v.phone = m.phone
+        and v.d >= (m.linked_at at time zone 'Asia/Bangkok')::date) >= 1)        f_paid,
+      count(*) filter (where phone is not null and (select count(distinct v.d) from crm.member_days v where v.phone = m.phone
+        and v.d >= (m.linked_at at time zone 'Asia/Bangkok')::date) >= 2)        f_back,
+      count(*) filter (where phone is not null and exists (select 1 from crm.pos_points x where x.phone = m.phone
+        and (x.last_redeem_at at time zone 'Asia/Bangkok')::date >= (m.linked_at at time zone 'Asia/Bangkok')::date)) f_redeem,
       (select count(*) from crm.pos_points)                                          ers_phones,
       (select max(synced_at) from crm.pos_points)                                    points_synced
     from m`;
