@@ -15,6 +15,7 @@
 // v14 (0027): rules take require_clean (default true).
 // v15 (0030, 2026-11-24): coupons carry a use window — use_from / use_to (HH:MM, Bangkok) and use_days (ISO 1–7);
 // template_save changes them only when the payload has use_days (the on/off switch sends none, so it keeps them).
+// v38 (2026-12-10): signup_check takes {from} for a date range and returns pid (person number within the answer).
 // v37 (2026-12-09): rules_data templates carry `held` = coupons given out, still usable, with no code taken yet (codes are
 // taken when the member presses use), so the page can show ready codes minus coupons already promised.
 // v36 (2026-12-08): signup_check judges each event on its own day in six groups (see signupCheck) and takes {cum:true}.
@@ -293,7 +294,9 @@ async function signupCheck(f: any) {
   const [t] = await sql`select to_char((now() at time zone 'Asia/Bangkok')::date, 'YYYY-MM-DD') d,
       (select to_char(min(linked_at at time zone 'Asia/Bangkok')::date, 'YYYY-MM-DD') from crm.line_members where phone is not null) start`;
   const d = /^\d{4}-\d{2}-\d{2}$/.test(String(f?.date ?? "")) ? String(f.date) : t.d;
-  const cum = f?.cum === true, from = cum ? (t.start ?? d) : d;
+  // v38: {from} = first day of a chosen range (ignored with cum); pid = one number per person inside this answer (for totals)
+  const fromIn = /^\d{4}-\d{2}-\d{2}$/.test(String(f?.from ?? "")) && String(f.from) <= d ? String(f.from) : d;
+  const cum = f?.cum === true, from = cum ? (t.start ?? d) : fromIn, many = from !== d;
   const branches = await sql`select branch_id, name, coalesce(short, left(name, 2)) short from crm.branches where active order by coalesce(short_sort, 100 + sort)`;
   const [fr] = await sql`select count(*) filter (where (added_at at time zone 'Asia/Bangkok')::date between ${from}::date and ${d}::date)::int added,
       count(*) filter (where (added_at at time zone 'Asia/Bangkok')::date between ${from}::date and ${d}::date and phone is null and blocked_at is null)::int added_unreg
@@ -315,8 +318,8 @@ async function signupCheck(f: any) {
     vx as (select 'g6' g, v.branch_id, v.phone, v.at, null::boolean later, l.branch_id from_branch
            from vv v join lm l using (phone) where l.lk::date <= v.d and l.branch_id is not null and l.branch_id <> v.branch_id),
     u as (select * from le union all select * from ee union all select * from ve union all select * from vx)
-    select g, branch_id, p4, to_char(at, ${cum ? "DD/MM HH24:MI" : "HH24:MI"}) at, later, from_branch from (
-      select distinct on (g, branch_id, phone) g, branch_id, right(phone, 4) p4, at, later, from_branch from u order by g, branch_id, phone, at desc) x
+    select g, branch_id, right(phone, 4) p4, dense_rank() over (order by phone)::int pid, to_char(at, ${many ? "DD/MM HH24:MI" : "HH24:MI"}) at, later, from_branch from (
+      select distinct on (g, branch_id, phone) g, branch_id, phone, at, later, from_branch from u order by g, branch_id, phone, at desc) x
     order by g, at`;
   const [rng] = await sql`select to_char(min(business_date), 'YYYY-MM-DD') bills_from,
       (select to_char(max(synced_at) at time zone 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') from crm.ers_customers) ers_at from crm.pos_bills`;
